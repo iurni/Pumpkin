@@ -80,6 +80,7 @@ impl ToFromWasmEvent for ChunkLoad {
             z: data.chunk_z,
             block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
             fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: std::sync::atomic::AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(std::collections::HashMap::default()),
             light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
             light_populated: std::sync::atomic::AtomicBool::new(false),
@@ -88,7 +89,9 @@ impl ToFromWasmEvent for ChunkLoad {
             dirty: std::sync::atomic::AtomicBool::new(false),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         };
         Self {
             world,
@@ -128,6 +131,7 @@ impl ToFromWasmEvent for ChunkSave {
             z: data.chunk_z,
             block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
             fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: std::sync::atomic::AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(std::collections::HashMap::default()),
             light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
             light_populated: std::sync::atomic::AtomicBool::new(false),
@@ -136,7 +140,9 @@ impl ToFromWasmEvent for ChunkSave {
             dirty: std::sync::atomic::AtomicBool::new(false),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         };
         Self {
             world,
@@ -171,6 +177,7 @@ impl ToFromWasmEvent for ChunkSend {
             z: data.chunk_z,
             block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
             fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
+            block_entity_snapshot_revision: std::sync::atomic::AtomicU64::new(0),
             pending_block_entities: std::sync::Mutex::new(std::collections::HashMap::default()),
             light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
             light_populated: std::sync::atomic::AtomicBool::new(false),
@@ -179,7 +186,9 @@ impl ToFromWasmEvent for ChunkSend {
             dirty: std::sync::atomic::AtomicBool::new(false),
             inhabited_time: std::sync::atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+            structure_spawn_bounds: std::sync::OnceLock::new(),
         };
         Self {
             world,
