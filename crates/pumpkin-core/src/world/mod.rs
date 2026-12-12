@@ -1088,7 +1088,7 @@ impl World {
     /// `get_block_entity` takes the saved NBT out of the chunk when it wakes an
     /// entity up - so this has to run before the chunk is dropped, or everything
     /// the entity did since it was loaded is lost.
-    pub(crate) fn save_block_entities(&self, chunk_pos: Vector2<i32>) {
+    fn save_block_entities(&self, chunk_pos: Vector2<i32>) {
         self.level.read_chunk_sync(&chunk_pos, |chunk| {
             self.sync_block_entities_to_chunk(chunk, false);
         });

@@ -624,6 +624,7 @@ impl SpawnRuleLevel for SpawnRegion<'_> {
             .get_biome_for_terrain_gen(pos.0.x, pos.0.y, pos.0.z)
     }
 }
+
 /// Spawns the initial passive creatures for a newly generated chunk, like vanilla
 /// `NaturalSpawner::spawnMobsForChunkGeneration`.
 pub fn spawn_mobs_for_chunk_generation(
@@ -1424,6 +1425,7 @@ mod tests {
         assert!(choose_spawner(&spawners[..1], &mut rng).is_none());
         assert!(choose_spawner(&[], &mut rng).is_none());
     }
+
     #[test]
     fn structure_spawn_overrides_match_piece_and_full_bounds() {
         use pumpkin_data::structures::StructureKeys;
