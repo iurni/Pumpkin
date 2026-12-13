@@ -761,6 +761,12 @@ impl BlockRegistry {
             return Ok(None);
         };
 
+        if !world.level.is_chunk_loaded(&clicked_block_pos.chunk_position())
+            || !world.level.is_chunk_loaded(&final_block_pos.chunk_position())
+        {
+            return Ok(None);
+        }
+
         if world.is_in_spawn_protection(player, &final_block_pos) {
             player.send_system_message(&pumpkin_util::text::TextComponent::translate_cross(
                 pumpkin_data::translation::java::BUILD_SPAWN_PROTECTION,

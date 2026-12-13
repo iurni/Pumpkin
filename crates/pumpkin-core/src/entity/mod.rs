@@ -1550,7 +1550,18 @@ pub fn position_rider(vehicle: &dyn EntityBase, passenger: &dyn EntityBase) {
             let (own, own_scale) = attachments_of(passenger);
             attachment_point(own.vehicle, own_scale, passenger_entity.yaw.load())
         });
-    passenger_entity.set_pos(vehicle_entity.pos.load() + seat - offset);
+    let old_pos = passenger_entity.pos.load();
+    let new_pos = vehicle_entity.pos.load() + seat - offset;
+    passenger_entity.set_pos(new_pos);
+    if let Some(player) = passenger.get_player()
+        && (new_pos != old_pos
+            || player.watched_section.load().center != passenger_entity.chunk_pos.load())
+    {
+        let world = passenger_entity.world.load();
+        if let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id) {
+            crate::world::chunker::update_position(&player_arc);
+        }
+    }
     vehicle.on_rider_positioned(passenger);
 }
 
@@ -6734,6 +6745,12 @@ impl Entity {
             }
 
             if !reposition {
+                if let Some(player) = passenger.get_player() {
+                    player.broadcast_position_sync(
+                        passenger_entity.pos.load(),
+                        passenger_entity.on_ground.load(Ordering::Relaxed),
+                    );
+                }
                 return;
             }
 
@@ -6783,6 +6800,13 @@ impl Entity {
                 // Vanilla: setSneaking(false) after dismount via sneak input
                 if passenger_entity.sneaking.load(Relaxed) {
                     passenger_entity.set_sneaking(false);
+                }
+                player.broadcast_position_sync(
+                    dismount_pos,
+                    passenger_entity.on_ground.load(Ordering::Relaxed),
+                );
+                if let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id) {
+                    crate::world::chunker::update_position(&player_arc);
                 }
             } else {
                 passenger_entity.set_pos(dismount_pos);
@@ -7836,6 +7860,157 @@ mod cross_dimension_teleport_tests {
 
         overworld.level.shutdown().await;
         end_world.level.shutdown().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod passenger_sync_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use arc_swap::ArcSwap;
+    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+    use pumpkin_data::entity::EntityType;
+    use pumpkin_data::packet::CURRENT_MC_VERSION;
+    use pumpkin_protocol::ConnectionState;
+    use pumpkin_protocol::java::client::play::CEntityPositionSync;
+    use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
+    use pumpkin_protocol::packet::MultiVersionJavaPacket;
+    use pumpkin_util::GameMode;
+    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+    use uuid::Uuid;
+
+    use crate::data::VanillaData;
+    use crate::entity::player::Player;
+    use crate::entity::r#type::from_type;
+    use crate::entity::{EntityBase, position_rider};
+    use crate::net::java::JavaClient;
+    use crate::net::java::pending::PendingConnection;
+    use crate::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
+    use crate::server::Server;
+    use crate::world::chunker;
+
+    async fn spawn_java_player(
+        server: &Arc<Server>,
+        world: &Arc<crate::world::World>,
+        name: &str,
+        pos: Vector3<f64>,
+    ) -> Result<(Arc<Player>, tokio::io::DuplexStream), Box<dyn std::error::Error>> {
+        let (transport, peer) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(transport);
+        let pending = PendingConnection::from_transport(
+            Box::new(read),
+            Box::new(write),
+            "127.0.0.1:25565".parse()?,
+            0,
+            PacketRateLimiter::new(false, 0.0, 0.0),
+            Arc::downgrade(server),
+        );
+        let profile = GameProfile {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            properties: ArcSwap::from_pointee(vec![]),
+            profile_actions: None,
+        };
+        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        client.connection_state.store(ConnectionState::Play);
+        client.start_outgoing_packet_task();
+        let player = Arc::new(Player::new(
+            Arc::new(ClientPlatform::Java(client)),
+            profile,
+            PlayerConfig::default(),
+            world,
+            GameMode::Survival,
+        ));
+        player.get_entity().set_pos(pos);
+        player.get_entity().last_sent_pos.store(pos);
+        world.add_player(&player)?;
+        chunker::update_position(&player);
+        Ok((player, peer))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn position_rider_updates_passenger_chunks_and_dismount_syncs_viewers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig::default(),
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+
+        let start = Vector3::new(8.5, 64.0, 8.5);
+        let (rider, _rider_peer) = spawn_java_player(&server, &world, "Rider", start).await?;
+        let dest = Vector3::new(136.5, 64.0, 8.5);
+        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", dest).await?;
+        viewer
+            .chunk_sender
+            .lock()
+            .unwrap()
+            .mark_sent_out_of_band(Vector2::new(8, 0));
+
+        let boat = from_type(&EntityType::OAK_BOAT, start, &world, Uuid::new_v4());
+        assert!(world.add_entity_silent(boat.clone()));
+        boat.get_entity()
+            .add_passenger_silently(boat.clone(), rider.clone());
+        position_rider(boat.as_ref(), rider.as_ref());
+        assert_eq!(rider.watched_section.load().center, Vector2::new(0, 0));
+
+        // Move boat 8 chunks east without any client player-move packets for the passenger
+        boat.get_entity().set_pos(dest);
+        position_rider(boat.as_ref(), rider.as_ref());
+        assert_eq!(rider.watched_section.load().center, Vector2::new(8, 0));
+
+        // Viewer begins tracking rider at destination and should receive CEntityPositionSync on dismount
+        world
+            .entity_tracker
+            .add_entity(&(rider.clone() as Arc<dyn EntityBase>), &world);
+
+        let (viewer_read, _viewer_write) = tokio::io::split(viewer_peer);
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_read));
+        for _ in 0..16 {
+            if tokio::time::timeout(Duration::from_millis(40), decoder.get_raw_packet())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        boat.get_entity()
+            .remove_passenger(rider.get_entity().entity_id);
+        assert!(
+            (rider.get_entity().last_sent_pos.load().x - dest.x).abs() < 4.0,
+            "dismount must update passenger last_sent_pos"
+        );
+
+        let mut saw_sync = false;
+        for _ in 0..8 {
+            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
+                Ok(Ok(pkt)) if pkt.id == CEntityPositionSync::to_id(CURRENT_MC_VERSION) => {
+                    saw_sync = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_sync, "viewer must receive CEntityPositionSync on passenger dismount");
+
+        world.level.shutdown().await;
         Ok(())
     }
 }

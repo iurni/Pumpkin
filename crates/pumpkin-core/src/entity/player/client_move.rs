@@ -332,13 +332,7 @@ impl Player {
         self.apply_look(requested);
 
         if pos_changed || rot_changed {
-            self.broadcast_client_move(
-                last_pos,
-                pos,
-                requested.on_ground,
-                pos_changed,
-                rot_changed,
-            );
+            self.broadcast_client_move(pos, requested.on_ground, pos_changed, rot_changed);
         }
 
         self.do_check_fall_damage(delta, requested.on_ground, requested.horizontal_collision);
@@ -389,7 +383,7 @@ impl Player {
             let entity = self.get_entity();
             let pos = entity.pos.load();
             let on_ground = entity.on_ground.load(Ordering::Relaxed);
-            self.broadcast_client_move(pos, pos, on_ground, false, true);
+            self.broadcast_client_move(pos, on_ground, false, true);
         }
     }
 
@@ -423,9 +417,42 @@ impl Player {
         );
     }
 
+    /// Broadcasts an authoritative absolute position sync to all tracking viewers and
+    /// updates `last_sent_pos` so subsequent relative deltas stay aligned.
+    pub(crate) fn broadcast_position_sync(&self, pos: Vector3<f64>, on_ground: bool) {
+        self.broadcast_absolute_move(pos, on_ground, true);
+    }
+
+    fn broadcast_absolute_move(&self, pos: Vector3<f64>, on_ground: bool, send_head_rot: bool) {
+        let entity = self.get_entity();
+        let world = entity.world.load_full();
+        let entity_id = entity.entity_id;
+        world.send_to_tracking_players_editioned(
+            entity,
+            &CEntityPositionSync::new(
+                entity_id.into(),
+                pos,
+                Vector3::new(0.0, 0.0, 0.0),
+                entity.yaw.load(),
+                entity.pitch.load(),
+                on_ground,
+            ),
+            &self.bedrock_move_packet(CMovePlayer::MODE_TELEPORT, on_ground, 0),
+        );
+        // Bedrock ignores head yaw on teleport -> a normal move re-asserts it
+        world.send_to_tracking_players_bedrock(
+            entity,
+            &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+        );
+        if send_head_rot {
+            let head = Self::packed_rot(entity.head_yaw.load());
+            world.send_to_tracking_players(entity, &CHeadRot::new(entity_id.into(), head));
+        }
+        entity.last_sent_pos.store(pos);
+    }
+
     fn broadcast_client_move(
         &self,
-        last_pos: Vector3<f64>,
         pos: Vector3<f64>,
         on_ground: bool,
         pos_changed: bool,
@@ -437,44 +464,31 @@ impl Player {
         let yaw = Self::packed_rot(entity.yaw.load());
         let pitch = Self::packed_rot(entity.pitch.load());
         let head = Self::packed_rot(entity.head_yaw.load());
-        let delta = pos - last_pos;
 
-        if pos_changed && delta.length_squared() >= 64.0 {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CEntityPositionSync::new(
-                    entity_id.into(),
-                    pos,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    entity.yaw.load(),
-                    entity.pitch.load(),
-                    on_ground,
-                ),
-                &self.bedrock_move_packet(CMovePlayer::MODE_TELEPORT, on_ground, 0),
-            );
-            // Bedrock ignores head yaw on teleport -> a normal move re-asserts it
-            world.send_to_tracking_players_bedrock(
-                entity,
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        } else if pos_changed && rot_changed {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CUpdateEntityPosRot::new(
-                    entity_id.into(),
-                    packed_delta(last_pos, pos),
-                    yaw,
-                    pitch,
-                    on_ground,
-                ),
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
-        } else if pos_changed {
-            world.send_to_tracking_players_editioned(
-                entity,
-                &CUpdateEntityPos::new(entity_id.into(), packed_delta(last_pos, pos), on_ground),
-                &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
-            );
+        if pos_changed {
+            let base = entity.last_sent_pos.load();
+            match encode_delta(base, pos) {
+                None => {
+                    self.broadcast_absolute_move(pos, on_ground, rot_changed);
+                    return;
+                }
+                Some(delta) if rot_changed => {
+                    world.send_to_tracking_players_editioned(
+                        entity,
+                        &CUpdateEntityPosRot::new(entity_id.into(), delta, yaw, pitch, on_ground),
+                        &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+                    );
+                    entity.last_sent_pos.store(pos);
+                }
+                Some(delta) => {
+                    world.send_to_tracking_players_editioned(
+                        entity,
+                        &CUpdateEntityPos::new(entity_id.into(), delta, on_ground),
+                        &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
+                    );
+                    entity.last_sent_pos.store(pos);
+                }
+            }
         } else if rot_changed {
             world.send_to_tracking_players_editioned(
                 entity,
@@ -489,16 +503,185 @@ impl Player {
     }
 }
 
-fn packed_delta(last_pos: Vector3<f64>, pos: Vector3<f64>) -> Vector3<i16> {
-    Vector3::new(
-        pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
-        pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
-        pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
-    )
+fn encode_pos(value: f64) -> i64 {
+    (value * 4096.0 + 0.5).floor() as i64
+}
+
+fn encode_delta(base: Vector3<f64>, pos: Vector3<f64>) -> Option<Vector3<i16>> {
+    Some(Vector3::new(
+        i16::try_from(encode_pos(pos.x) - encode_pos(base.x)).ok()?,
+        i16::try_from(encode_pos(pos.y) - encode_pos(base.y)).ok()?,
+        i16::try_from(encode_pos(pos.z) - encode_pos(base.z)).ok()?,
+    ))
 }
 
 fn dismount_if_riding(entity: &crate::entity::Entity) {
     if let Some(vehicle) = entity.get_vehicle() {
         vehicle.get_entity().remove_passenger(entity.entity_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use arc_swap::ArcSwap;
+    use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
+    use pumpkin_data::packet::CURRENT_MC_VERSION;
+    use pumpkin_protocol::ConnectionState;
+    use pumpkin_protocol::java::client::play::{
+        CEntityPositionSync, CUpdateEntityPos, CUpdateEntityRot,
+    };
+    use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
+    use pumpkin_protocol::packet::MultiVersionJavaPacket;
+    use pumpkin_util::GameMode;
+    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+    use uuid::Uuid;
+
+    use super::{ClientMove, encode_delta};
+    use crate::data::VanillaData;
+    use crate::entity::EntityBase;
+    use crate::entity::player::Player;
+    use crate::net::java::JavaClient;
+    use crate::net::java::pending::PendingConnection;
+    use crate::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
+    use crate::server::Server;
+    use crate::world::chunker;
+
+    async fn spawn_java_player(
+        server: &Arc<Server>,
+        world: &Arc<crate::world::World>,
+        name: &str,
+        pos: Vector3<f64>,
+    ) -> Result<(Arc<Player>, tokio::io::DuplexStream), Box<dyn std::error::Error>> {
+        let (transport, peer) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(transport);
+        let pending = PendingConnection::from_transport(
+            Box::new(read),
+            Box::new(write),
+            "127.0.0.1:25565".parse()?,
+            0,
+            PacketRateLimiter::new(false, 0.0, 0.0),
+            Arc::downgrade(server),
+        );
+        let profile = GameProfile {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            properties: ArcSwap::from_pointee(vec![]),
+            profile_actions: None,
+        };
+        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        client.connection_state.store(ConnectionState::Play);
+        client.start_outgoing_packet_task();
+        let player = Arc::new(Player::new(
+            Arc::new(ClientPlatform::Java(client)),
+            profile,
+            PlayerConfig::default(),
+            world,
+            GameMode::Survival,
+        ));
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(pos);
+        player.get_entity().last_sent_pos.store(pos);
+        world.add_player(&player)?;
+        Ok((player, peer))
+    }
+
+    async fn read_packet_ids(
+        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        max_packets: usize,
+    ) -> Vec<i32> {
+        let mut ids = Vec::new();
+        for _ in 0..max_packets {
+            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
+                Ok(Ok(pkt)) => ids.push(pkt.id),
+                _ => break,
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn encode_delta_respects_vanilla_8_block_limit() {
+        let base = Vector3::new(0.0, 64.0, 0.0);
+        assert!(encode_delta(base, Vector3::new(7.9, 64.0, 0.0)).is_some());
+        assert!(encode_delta(base, Vector3::new(8.0, 64.0, 0.0)).is_none());
+        assert!(encode_delta(base, Vector3::new(-8.0005, 64.0, 0.0)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn broadcast_client_move_uses_last_sent_pos_for_large_desync_and_rot_preserves_base()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let basic = BasicConfiguration {
+            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            allow_nether: false,
+            allow_end: false,
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.networking.bedrock.online_mode = false;
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig::default(),
+            VanillaData::default(),
+            vec![],
+        )
+        .await?;
+        let world = server.worlds.load().first().cloned().ok_or("No world")?;
+
+        let start = Vector3::new(100.5, 64.0, 12.5);
+        let (mover, _mover_peer) = spawn_java_player(&server, &world, "Mover", start).await?;
+        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", start).await?;
+        chunker::update_position(&viewer);
+        viewer
+            .chunk_sender
+            .lock()
+            .unwrap()
+            .mark_sent_out_of_band(Vector2::new(6, 0));
+        world
+            .entity_tracker
+            .add_entity(&(mover.clone() as Arc<dyn EntityBase>), &world);
+
+        let (viewer_read, _viewer_write) = tokio::io::split(viewer_peer);
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_read));
+        let _drain = read_packet_ids(&mut decoder, 16).await;
+
+        // Rotating without moving must NOT clobber `last_sent_pos`
+        let dismounted_at = Vector3::new(230.5, 64.0, 12.5);
+        mover.get_entity().set_pos(dismounted_at);
+        mover.apply_and_broadcast_look(ClientMove {
+            position: None,
+            yaw: Some(45.0),
+            pitch: Some(10.0),
+            head_yaw: None,
+            on_ground: false,
+            horizontal_collision: false,
+        });
+        assert_eq!(mover.get_entity().last_sent_pos.load(), start);
+        let rot_ids = read_packet_ids(&mut decoder, 8).await;
+        assert!(rot_ids.contains(&CUpdateEntityRot::to_id(CURRENT_MC_VERSION)));
+
+        // Walking 1.0 block (`last_pos` delta = 1.0, but `last_sent_pos` delta = 129.0) must emit CEntityPositionSync
+        let walked = Vector3::new(229.5, 64.0, 12.5);
+        mover.get_entity().set_pos(walked);
+        mover.broadcast_client_move(walked, true, true, false);
+        assert_eq!(mover.get_entity().last_sent_pos.load(), walked);
+
+        let move_ids = read_packet_ids(&mut decoder, 8).await;
+        assert!(move_ids.contains(&CEntityPositionSync::to_id(CURRENT_MC_VERSION)));
+        assert!(!move_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
+
+        // Subsequent 1.0-block step sends relative CUpdateEntityPos and updates `last_sent_pos`
+        let next = Vector3::new(228.5, 64.0, 12.5);
+        mover.get_entity().set_pos(next);
+        mover.broadcast_client_move(next, true, true, false);
+        assert_eq!(mover.get_entity().last_sent_pos.load(), next);
+        let small_ids = read_packet_ids(&mut decoder, 8).await;
+        assert!(small_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
+
+        Ok(())
     }
 }

@@ -5983,14 +5983,23 @@ impl World {
             .sent
             .contains(&center_chunk)
         {
-            let mut sender = player
-                .chunk_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // A world change resets the sender under this lock, after bumping the epoch,
-            // so the chunk of the old world is not recorded in the new world's sender
-            if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
-                sender.mark_sent_out_of_band(center_chunk);
+            let marked = {
+                let mut sender = player
+                    .chunk_sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // A world change resets the sender under this lock, after bumping the epoch,
+                // so the chunk of the old world is not recorded in the new world's sender
+                if player.chunk_send_epoch.load(Ordering::Relaxed) == epoch {
+                    sender.mark_sent_out_of_band(center_chunk);
+                    true
+                } else {
+                    false
+                }
+            };
+            if marked && let Some(player_arc) = self.get_player_by_uuid(player.gameprofile.id) {
+                self.entity_tracker
+                    .update_player_chunks(&player_arc, self, &[center_chunk]);
             }
         }
     }
