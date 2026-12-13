@@ -1228,6 +1228,12 @@ impl MobEntity {
                     attack_damage,
                 );
             }
+            crate::enchantment::EnchantmentHelper::on_post_attack(
+                caller,
+                target,
+                &weapon,
+                DamageType::MOB_ATTACK,
+            );
 
             self.living_entity
                 .last_attacking_id
@@ -2136,7 +2142,7 @@ pub trait Mob: EntityBase + Send + Sync {
                 let stack = equipment.equipment.get(&slot)?;
                 let shearing_sound = stack
                     .get_data_component::<EquippableImpl>()
-                    .filter(|equippable| equippable.can_be_sheared)?
+                    .filter(|equippable| equippable.can_be_sheared && *equippable.slot == slot)?
                     .shearing_sound
                     .clone();
                 (creative || !prevents_armor_change(stack))
@@ -2171,14 +2177,21 @@ pub trait Mob: EntityBase + Send + Sync {
             },
         );
         let item_id = stack.item.registry_key.to_string();
+        let dropped = !stack.is_empty() && !stack.is_broken();
         entity.spawn_at_location_with_offset(stack, super::average_passenger_attachment(self));
-        player.trigger_advancement(
-            crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
-                entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
-                item_id,
-            },
-        );
-        world.play_sound_event(&shearing_sound, SoundCategory::Neutral, &entity.pos.load());
+        if dropped {
+            player.trigger_advancement(
+                crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerShearedEquipment {
+                    entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
+                    item_id,
+                },
+            );
+        }
+        if let Some(shearing_sound) = &shearing_sound
+            && !entity.is_silent()
+        {
+            world.play_sound_event(shearing_sound, self.mob_sound_source(), &entity.pos.load());
+        }
         Some(true)
     }
 
@@ -2416,11 +2429,13 @@ pub trait Mob: EntityBase + Send + Sync {
         caller: &dyn EntityBase,
         fall_distance: f64,
         damage_modifier: f32,
+        damage_type: DamageType,
     ) -> bool {
         self.get_mob_entity().living_entity.cause_fall_damage(
             caller,
             fall_distance,
             damage_modifier,
+            damage_type,
         )
     }
 
@@ -2437,6 +2452,8 @@ pub trait Mob: EntityBase + Send + Sync {
     fn ignores_block_triggers(&self) -> bool {
         false
     }
+
+    fn on_changed_block(&self, _pos: BlockPos) {}
 
     fn on_removed(&self) {}
 
@@ -2556,6 +2573,16 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn do_push(&self, _entity: &Arc<dyn EntityBase>) {}
+
+    /// See [`EntityBase::is_invulnerable_to`].
+    fn mob_is_invulnerable_to(
+        &self,
+        damage_type: &DamageType,
+        _source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        self.get_entity().is_invulnerable_to(damage_type, cause)
+    }
 
     /// Runs before the normal damage path; `Some` ends the damage with that result.
     fn mob_hurt_server(
@@ -3512,6 +3539,15 @@ impl<T: Mob + Send + 'static> EntityBase for T {
 
     fn projectile_receives_side_effects_on_hit(&self, was_hurt: bool) -> bool {
         Mob::projectile_receives_side_effects_on_hit(self, was_hurt)
+    }
+
+    fn is_invulnerable_to(
+        &self,
+        damage_type: &DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        self.mob_is_invulnerable_to(damage_type, source, cause)
     }
 
     fn damage_with_context(
