@@ -1,77 +1,36 @@
-use super::EnderDragonPhase;
-use crate::entity::EntityBase;
-use crate::entity::boss::ender_dragon::{EnderDragonEntity, Vector3Ext};
+use super::{EnderDragonEntity, EnderDragonPhase, Phase};
+use crate::entity::{EntityBase, ai::pathfinder::path::Path, mob::Mob};
+use rand::RngExt;
 
-pub struct CirclingPhase;
-
-impl super::Phase for CirclingPhase {
-    fn get_type(&self) -> EnderDragonPhase {
-        EnderDragonPhase::Circling
-    }
-
-    fn begin(&self, dragon: &EnderDragonEntity) {
-        dragon.reset_flight_path();
-    }
-
-    fn tick(&self, dragon: &EnderDragonEntity) {
-        if !dragon.flight_target_reached() {
+impl Phase {
+    pub(super) fn circle(&self, dragon: &EnderDragonEntity) {
+        if !self.needs_new_target(dragon) {
             return;
         }
-
-        if dragon.follow_next_flight_node(None) {
-            return;
-        }
-
-        let alive_crystals = dragon.alive_crystals();
-        let crystals = alive_crystals.unwrap_or(0);
-        let has_flown = dragon
-            .target_location
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if has_flown {
-            if rand::random_range(0..crystals + 3) == 0 {
+        let crystals = dragon.crystals_alive();
+        if self.flight().path.as_ref().is_some_and(Path::is_done) {
+            let egg = dragon.egg();
+            let count = crystals.unwrap_or_default();
+            let mut random = dragon.get_random();
+            if random.random_range(0..count + 3) == 0 {
                 dragon.set_phase(EnderDragonPhase::LandingApproach);
                 return;
             }
-            let podium = dragon.podium_position();
-            if let Some(player) = dragon.nearest_combat_player(podium, 192.0, f64::INFINITY, false)
-            {
-                let distance = podium.distance_squared(player.get_entity().pos.load());
-                if rand::random_range(0..(distance / 512.0 + 2.0) as i32) == 0
-                    || rand::random_range(0..crystals + 2) == 0
+            if let Some(player) = dragon.nearest_player_to_egg(egg) {
+                let distance = egg
+                    .to_centered_f64()
+                    .squared_distance_to_vec(&player.get_entity().pos.load())
+                    / 512.0;
+                if random.random_range(0..(distance + 2.0) as i32) == 0
+                    || random.random_range(0..count + 2) == 0
                 {
-                    *dragon
-                        .target_player
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(player.gameprofile.id);
-                    dragon.set_phase(EnderDragonPhase::Strafing);
+                    dragon.strafe_player(&player);
                     return;
                 }
             }
         }
-
-        let from = dragon.find_closest_node();
-        let mut next = from as i32;
-        let mut clockwise = dragon
-            .holding_pattern_clockwise
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if rand::random_range(0..8) == 0 {
-            *clockwise = !*clockwise;
-            next += 6;
-        }
-        next += if *clockwise { 1 } else { -1 };
-        drop(clockwise);
-        // Holding pattern selects the outer ring while linked to a fight. With no crystals
-        // the path search still excludes those outer nodes and may return a partial route.
-        let to = if alive_crystals.is_some() {
-            next.rem_euclid(12) as usize
-        } else {
-            ((next - 12).rem_euclid(8) + 12) as usize
-        };
-        dragon.plan_flight_path(from, to);
-        dragon.follow_next_flight_node(Some(from));
+        // Holding considers the outer ring even with zero crystals, unlike strafing.
+        self.flight()
+            .circle(dragon, crystals.is_some_and(|n| n >= 0));
     }
 }
