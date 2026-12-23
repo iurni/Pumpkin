@@ -716,7 +716,11 @@ mod failed_place_resync_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
-            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            default_level_name: directory
+                .path()
+                .join("world")
+                .to_string_lossy()
+                .into_owned(),
             allow_nether: false,
             allow_end: false,
             ..Default::default()
@@ -749,7 +753,8 @@ mod failed_place_resync_tests {
             properties: ArcSwap::from_pointee(vec![]),
             profile_actions: None,
         };
-        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        let mut client =
+            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
         client.connection_state.store(ConnectionState::Play);
         client.start_outgoing_packet_task();
         let player = Arc::new(Player::new(
@@ -764,14 +769,22 @@ mod failed_place_resync_tests {
         world.add_player(&player)?;
 
         // Load chunk (0, 0), place floor at y=64, leave (8, 65, 8) blocked by the player's own hitbox.
-        world.level.get_or_fetch_chunk(Vector2::new(0, 0), |_| ()).await;
+        world
+            .level
+            .get_or_fetch_chunk(Vector2::new(0, 0), |_| ())
+            .await;
         let clicked = BlockPos::new(8, 64, 8);
-        world.set_block_state(&clicked, Block::STONE.default_state.id, BlockFlags::NOTIFY_ALL);
+        world.set_block_state(
+            &clicked,
+            Block::STONE.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
 
         let slot = player.inventory().get_selected_slot() as usize;
-        player
-            .inventory()
-            .set_stack_in_hand(pumpkin_util::Hand::Right, ItemStack::new(8, &Item::COBBLESTONE));
+        player.inventory().set_stack_in_hand(
+            pumpkin_util::Hand::Right,
+            ItemStack::new(8, &Item::COBBLESTONE),
+        );
 
         let (peer_read, _peer_write) = tokio::io::split(peer);
         let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer_read));
@@ -803,7 +816,10 @@ mod failed_place_resync_tests {
                 _ => break,
             }
         }
-        assert!(block_updates >= 2, "expected clicked + adjacent CBlockUpdate, got {block_updates}");
+        assert!(
+            block_updates >= 2,
+            "expected clicked + adjacent CBlockUpdate, got {block_updates}"
+        );
         assert!(
             slot_syncs >= 1,
             "expected CSetPlayerInventory hand resync for slot {slot}"
@@ -837,7 +853,10 @@ mod failed_place_resync_tests {
                 _ => break,
             }
         }
-        assert!(far_block_updates >= 2, "expected unloaded-chunk CBlockUpdate resync");
+        assert!(
+            far_block_updates >= 2,
+            "expected unloaded-chunk CBlockUpdate resync"
+        );
         assert!(
             far_slot_syncs >= 1,
             "expected unloaded-chunk CSetPlayerInventory resync"

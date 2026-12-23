@@ -235,8 +235,12 @@ impl BlockRegistry {
             return Ok(None);
         };
 
-        if !world.level.is_chunk_loaded(&clicked_block_pos.chunk_position())
-            || !world.level.is_chunk_loaded(&final_block_pos.chunk_position())
+        if !world
+            .level
+            .is_chunk_loaded(&clicked_block_pos.chunk_position())
+            || !world
+                .level
+                .is_chunk_loaded(&final_block_pos.chunk_position())
         {
             return Ok(None);
         }

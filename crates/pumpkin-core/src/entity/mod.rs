@@ -8898,7 +8898,8 @@ mod passenger_sync_tests {
             properties: ArcSwap::from_pointee(vec![]),
             profile_actions: None,
         };
-        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        let mut client =
+            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
         client.connection_state.store(ConnectionState::Play);
         client.start_outgoing_packet_task();
         let player = Arc::new(Player::new(
@@ -8920,7 +8921,11 @@ mod passenger_sync_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
-            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            default_level_name: directory
+                .path()
+                .join("world")
+                .to_string_lossy()
+                .into_owned(),
             allow_nether: false,
             allow_end: false,
             ..Default::default()
@@ -8993,7 +8998,10 @@ mod passenger_sync_tests {
                 _ => break,
             }
         }
-        assert!(saw_sync, "viewer must receive CEntityPositionSync on passenger dismount");
+        assert!(
+            saw_sync,
+            "viewer must receive CEntityPositionSync on passenger dismount"
+        );
 
         world.level.shutdown().await;
         Ok(())

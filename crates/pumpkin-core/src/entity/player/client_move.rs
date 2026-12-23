@@ -378,12 +378,7 @@ impl Player {
         let last_pos = entity.pos.load();
         let pos = last_pos + movement;
         entity.set_pos(pos);
-        self.broadcast_client_move(
-            pos,
-            entity.on_ground.load(Ordering::Relaxed),
-            true,
-            false,
-        );
+        self.broadcast_client_move(pos, entity.on_ground.load(Ordering::Relaxed), true, false);
         // The client's next move can repeat this position, which skips the update there.
         if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
             chunker::update_position(&player);
@@ -622,7 +617,8 @@ mod tests {
             properties: ArcSwap::from_pointee(vec![]),
             profile_actions: None,
         };
-        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        let mut client =
+            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
         client.connection_state.store(ConnectionState::Play);
         client.start_outgoing_packet_task();
         let player = Arc::new(Player::new(
@@ -640,7 +636,9 @@ mod tests {
     }
 
     async fn read_packet_ids(
-        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        decoder: &mut TCPNetworkDecoder<
+            tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        >,
         max_packets: usize,
     ) -> Vec<i32> {
         let mut ids = Vec::new();
@@ -666,7 +664,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
-            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            default_level_name: directory
+                .path()
+                .join("world")
+                .to_string_lossy()
+                .into_owned(),
             allow_nether: false,
             allow_end: false,
             ..Default::default()
