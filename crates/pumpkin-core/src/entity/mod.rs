@@ -6964,6 +6964,10 @@ impl Entity {
         self.add_passenger_inner(vehicle, passenger, false, can_attach)
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers pass owned Arc for vehicle and passenger"
+    )]
     pub fn add_passenger_with_force(
         &self,
         vehicle: Arc<dyn EntityBase>,
@@ -6976,14 +6980,19 @@ impl Entity {
         };
         let passenger_id = passenger.get_entity().entity_id;
         let max_passengers = vehicle.max_passengers();
-        self.add_passenger_inner(&vehicle, &passenger, force, |already_riding, passengers| {
-            force
-                || (!already_riding
-                    && passengers.len() < max_passengers
-                    && !passengers
-                        .iter()
-                        .any(|p| p.get_entity().entity_id == passenger_id))
-        })
+        vehicle.get_entity().add_passenger_inner(
+            &vehicle,
+            &passenger,
+            force,
+            |already_riding, passengers| {
+                force
+                    || (!already_riding
+                        && passengers.len() < max_passengers
+                        && !passengers
+                            .iter()
+                            .any(|p| p.get_entity().entity_id == passenger_id))
+            },
+        )
     }
 
     #[expect(
@@ -6997,7 +7006,6 @@ impl Entity {
         force: bool,
         can_attach: impl FnOnce(bool, &[Arc<dyn EntityBase>]) -> bool,
     ) -> bool {
-        let vehicle_entity = vehicle.get_entity();
         let passenger_id = passenger.get_entity().entity_id;
         let mut carrier = Some(vehicle.clone());
         while let Some(current) = carrier {
@@ -7019,14 +7027,14 @@ impl Entity {
         let mut mount_event =
             crate::plugin::api::events::entity::entity_mount::EntityMountEvent::new(
                 passenger.get_entity().entity_id,
-                vehicle_entity.entity_id,
+                self.entity_id,
             );
         let mut vehicle_enter =
             crate::plugin::api::events::vehicle::vehicle_enter::VehicleEnterEvent::new(
-                vehicle_entity.entity_id,
+                self.entity_id,
                 passenger.get_entity().entity_id,
             );
-        if let Some(server) = vehicle_entity.world.load().server.upgrade() {
+        if let Some(server) = self.world.load().server.upgrade() {
             mount_event = server.plugin_manager.fire_blocking(&server, mount_event);
             vehicle_enter = server.plugin_manager.fire_blocking(&server, vehicle_enter);
         }
@@ -7040,7 +7048,7 @@ impl Entity {
         // Vanilla `startRiding` -> `stopRiding`, a regular dismount. A plugin that cancels
         // it keeps the passenger on its current vehicle.
         if let Some(old_vehicle) = passenger_entity.get_vehicle() {
-            if old_vehicle.get_entity().entity_id == vehicle_entity.entity_id {
+            if old_vehicle.get_entity().entity_id == self.entity_id {
                 return false;
             }
             old_vehicle.get_entity().remove_passenger(passenger_id);
@@ -7056,7 +7064,7 @@ impl Entity {
             return false;
         }
 
-        let mut passengers = vehicle_entity
+        let mut passengers = self
             .passengers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7084,10 +7092,7 @@ impl Entity {
                 .map(|p| format!("minecraft:{}", p.get_entity().entity_type.resource_name));
             player.trigger_advancement(
                 crate::entity::player::advancement::trigger::AdvancementTrigger::StartedRiding {
-                    vehicle_type: Some(format!(
-                        "minecraft:{}",
-                        vehicle_entity.entity_type.resource_name
-                    )),
+                    vehicle_type: Some(format!("minecraft:{}", self.entity_type.resource_name)),
                     passenger_type: other_passenger_type,
                 },
             );
@@ -7098,7 +7103,7 @@ impl Entity {
                         crate::entity::player::advancement::trigger::AdvancementTrigger::StartedRiding {
                             vehicle_type: Some(format!(
                                 "minecraft:{}",
-                                vehicle_entity.entity_type.resource_name
+                                self.entity_type.resource_name
                             )),
                             passenger_type: Some(format!(
                                 "minecraft:{}",
@@ -7122,7 +7127,7 @@ impl Entity {
         let displaced_driver = passengers
             .first()
             .filter(|rider| {
-                vehicle_entity.entity_type.boat.is_some()
+                self.entity_type.boat.is_some()
                     && passenger.get_player().is_some()
                     && rider.get_player().is_none()
             })
@@ -7169,7 +7174,7 @@ impl Entity {
 
         let be_link = pumpkin_protocol::bedrock::client::CSetActorLink {
             link: pumpkin_protocol::bedrock::client::common::ActorLink {
-                ridden_unique_id: VarLong(i64::from(vehicle_entity.entity_id)),
+                ridden_unique_id: VarLong(i64::from(self.entity_id)),
                 rider_unique_id: VarLong(i64::from(passenger_entity_id)),
                 link_type,
                 immediate: true,
@@ -7178,8 +7183,8 @@ impl Entity {
             },
         };
 
-        let world = vehicle_entity.world.load();
-        let chunk_pos = vehicle_entity.chunk_pos.load();
+        let world = self.world.load();
+        let chunk_pos = self.chunk_pos.load();
         if let Some(rider_id) = displaced_driver {
             world.broadcast_to_chunk_bedrock(
                 chunk_pos,
@@ -7195,7 +7200,7 @@ impl Entity {
         }
         world.broadcast_to_chunk_editioned(
             chunk_pos,
-            &CSetPassengers::new(VarInt(vehicle_entity.entity_id), &passenger_ids),
+            &CSetPassengers::new(VarInt(self.entity_id), &passenger_ids),
             &be_link,
         );
 
@@ -8876,7 +8881,7 @@ mod passenger_sync_tests {
     use crate::server::Server;
     use crate::world::chunker;
 
-    async fn spawn_java_player(
+    fn spawn_java_player(
         server: &Arc<Server>,
         world: &Arc<crate::world::World>,
         name: &str,
@@ -8943,9 +8948,9 @@ mod passenger_sync_tests {
         let world = server.worlds.load().first().cloned().ok_or("No world")?;
 
         let start = Vector3::new(8.5, 64.0, 8.5);
-        let (rider, _rider_peer) = spawn_java_player(&server, &world, "Rider", start).await?;
+        let (rider, _rider_peer) = spawn_java_player(&server, &world, "Rider", start)?;
         let dest = Vector3::new(136.5, 64.0, 8.5);
-        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", dest).await?;
+        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", dest)?;
         viewer
             .chunk_sender
             .lock()
@@ -8994,7 +8999,7 @@ mod passenger_sync_tests {
                     saw_sync = true;
                     break;
                 }
-                Ok(Ok(_)) => continue,
+                Ok(Ok(_)) => {}
                 _ => break,
             }
         }

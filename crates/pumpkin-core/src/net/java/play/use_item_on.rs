@@ -711,6 +711,66 @@ mod failed_place_resync_tests {
     use crate::net::{ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig};
     use crate::server::Server;
 
+    async fn count_resync_packets(
+        decoder: &mut TCPNetworkDecoder<
+            tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        >,
+    ) -> (usize, usize) {
+        let mut block_updates = 0usize;
+        let mut slot_syncs = 0usize;
+        for _ in 0..8 {
+            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
+                Ok(Ok(pkt)) if pkt.id == CBlockUpdate::to_id(CURRENT_MC_VERSION) => {
+                    block_updates += 1;
+                }
+                Ok(Ok(pkt)) if pkt.id == CSetPlayerInventory::to_id(CURRENT_MC_VERSION) => {
+                    slot_syncs += 1;
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+        }
+        (block_updates, slot_syncs)
+    }
+
+    fn spawn_java_player(
+        server: &Arc<Server>,
+        world: &Arc<crate::world::World>,
+        pos: Vector3<f64>,
+    ) -> Result<(Arc<Player>, tokio::io::DuplexStream), Box<dyn std::error::Error>> {
+        let (transport, peer) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(transport);
+        let pending = PendingConnection::from_transport(
+            Box::new(read),
+            Box::new(write),
+            "127.0.0.1:25565".parse()?,
+            0,
+            PacketRateLimiter::new(false, 0.0, 0.0),
+            Arc::downgrade(server),
+        );
+        let profile = GameProfile {
+            id: Uuid::new_v4(),
+            name: "PlaceTest".into(),
+            properties: ArcSwap::from_pointee(vec![]),
+            profile_actions: None,
+        };
+        let mut client =
+            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        client.connection_state.store(ConnectionState::Play);
+        client.start_outgoing_packet_task();
+        let player = Arc::new(Player::new(
+            Arc::new(ClientPlatform::Java(client)),
+            profile,
+            PlayerConfig::default(),
+            world,
+            GameMode::Survival,
+        ));
+        player.set_client_loaded(true);
+        player.get_entity().set_pos(pos);
+        world.add_player(&player)?;
+        Ok((player, peer))
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn failed_and_unloaded_block_place_resync_blocks_and_hand_slot()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -736,37 +796,7 @@ mod failed_place_resync_tests {
         )
         .await?;
         let world = server.worlds.load().first().cloned().ok_or("No world")?;
-
-        let (transport, peer) = tokio::io::duplex(1 << 16);
-        let (read, write) = tokio::io::split(transport);
-        let pending = PendingConnection::from_transport(
-            Box::new(read),
-            Box::new(write),
-            "127.0.0.1:25565".parse()?,
-            0,
-            PacketRateLimiter::new(false, 0.0, 0.0),
-            Arc::downgrade(&server),
-        );
-        let profile = GameProfile {
-            id: Uuid::new_v4(),
-            name: "PlaceTest".into(),
-            properties: ArcSwap::from_pointee(vec![]),
-            profile_actions: None,
-        };
-        let mut client =
-            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
-        client.connection_state.store(ConnectionState::Play);
-        client.start_outgoing_packet_task();
-        let player = Arc::new(Player::new(
-            Arc::new(ClientPlatform::Java(client)),
-            profile,
-            PlayerConfig::default(),
-            &world,
-            GameMode::Survival,
-        ));
-        player.set_client_loaded(true);
-        player.get_entity().set_pos(Vector3::new(8.5, 65.0, 8.5));
-        world.add_player(&player)?;
+        let (player, peer) = spawn_java_player(&server, &world, Vector3::new(8.5, 65.0, 8.5))?;
 
         // Load chunk (0, 0), place floor at y=64, leave (8, 65, 8) blocked by the player's own hitbox.
         world
@@ -802,20 +832,7 @@ mod failed_place_resync_tests {
         java.handle_use_item_on(&player, &packet, &server)?;
 
         assert_eq!(player.inventory().held_item().item_count, 8);
-        let mut block_updates = 0usize;
-        let mut slot_syncs = 0usize;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) if pkt.id == CBlockUpdate::to_id(CURRENT_MC_VERSION) => {
-                    block_updates += 1;
-                }
-                Ok(Ok(pkt)) if pkt.id == CSetPlayerInventory::to_id(CURRENT_MC_VERSION) => {
-                    slot_syncs += 1;
-                }
-                Ok(Ok(_)) => continue,
-                _ => break,
-            }
-        }
+        let (block_updates, slot_syncs) = count_resync_packets(&mut decoder).await;
         assert!(
             block_updates >= 2,
             "expected clicked + adjacent CBlockUpdate, got {block_updates}"
@@ -839,20 +856,7 @@ mod failed_place_resync_tests {
         };
         java.handle_use_item_on(&player, &far_packet, &server)?;
         assert_eq!(player.inventory().held_item().item_count, 8);
-        let mut far_block_updates = 0usize;
-        let mut far_slot_syncs = 0usize;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) if pkt.id == CBlockUpdate::to_id(CURRENT_MC_VERSION) => {
-                    far_block_updates += 1;
-                }
-                Ok(Ok(pkt)) if pkt.id == CSetPlayerInventory::to_id(CURRENT_MC_VERSION) => {
-                    far_slot_syncs += 1;
-                }
-                Ok(Ok(_)) => continue,
-                _ => break,
-            }
-        }
+        let (far_block_updates, far_slot_syncs) = count_resync_packets(&mut decoder).await;
         assert!(
             far_block_updates >= 2,
             "expected unloaded-chunk CBlockUpdate resync"

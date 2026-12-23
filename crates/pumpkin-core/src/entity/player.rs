@@ -2594,16 +2594,15 @@ impl Player {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             respawn_guard.clone()?
         };
-        let current_world = self.world();
-        let world = if current_world.dimension == respawn_point.dimension {
-            current_world
+        let world = if self.world().dimension == respawn_point.dimension {
+            self.world()
         } else {
-            let server = current_world.server.upgrade()?;
-            let world = server.get_world_from_dimension(&respawn_point.dimension);
-            if world.dimension != respawn_point.dimension {
-                return None;
-            }
-            world
+            let world = self
+                .world()
+                .server
+                .upgrade()?
+                .get_world_from_dimension(&respawn_point.dimension);
+            (world.dimension == respawn_point.dimension).then_some(world)?
         };
         let pos = &respawn_point.position;
 

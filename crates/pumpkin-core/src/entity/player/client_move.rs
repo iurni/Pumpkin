@@ -595,7 +595,7 @@ mod tests {
     use crate::server::Server;
     use crate::world::chunker;
 
-    async fn spawn_java_player(
+    fn spawn_java_player(
         server: &Arc<Server>,
         world: &Arc<crate::world::World>,
         name: &str,
@@ -686,8 +686,8 @@ mod tests {
         let world = server.worlds.load().first().cloned().ok_or("No world")?;
 
         let start = Vector3::new(100.5, 64.0, 12.5);
-        let (mover, _mover_peer) = spawn_java_player(&server, &world, "Mover", start).await?;
-        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", start).await?;
+        let (mover, _mover_peer) = spawn_java_player(&server, &world, "Mover", start)?;
+        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", start)?;
         chunker::update_position(&viewer);
         viewer
             .chunk_sender
