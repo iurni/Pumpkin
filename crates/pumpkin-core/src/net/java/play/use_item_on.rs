@@ -766,6 +766,9 @@ mod failed_place_resync_tests {
             GameMode::Survival,
         ));
         player.set_client_loaded(true);
+        player
+            .permission_lvl
+            .store(pumpkin_util::permission::PermissionLvl::Four);
         player.get_entity().set_pos(pos);
         world.add_player(&player)?;
         Ok((player, peer))

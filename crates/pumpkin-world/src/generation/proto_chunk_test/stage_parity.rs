@@ -805,8 +805,9 @@ fn surface_builder_preserves_tree_features_across_border() {
     );
 }
 
-/// A Surface-stage chunk is stored as Terrain and resumes at Noise. Re-running
-/// surface rules on the already surfaced blocks must not create buried topsoil.
+/// A Surface-stage chunk is stored as Terrain with `PumpkinTerrainStage`, while
+/// legacy/vanilla Terrain chunks resume at Noise. Re-running surface rules on
+/// already surfaced blocks must not create buried topsoil.
 #[test]
 fn surface_resume_does_not_create_buried_topsoil() {
     use crate::chunk::{
@@ -870,6 +871,17 @@ fn surface_resume_does_not_create_buried_topsoil() {
     let bytes = AnvilRegion::serialize_chunk(chunk_data.as_ref()).unwrap();
     let loaded = ChunkData::from_bytes(&bytes, Vector2::new(cx, cz)).unwrap();
     assert_eq!(loaded.status, ChunkStatus::Terrain);
+    assert_eq!(
+        ProtoChunk::from_chunk_data(&loaded, &world_gen).stage,
+        StagedChunkEnum::Surface
+    );
+    // Legacy/vanilla Terrain chunks lack PumpkinTerrainStage and resume at Noise.
+    loaded
+        .preserved_tags
+        .lock()
+        .unwrap()
+        .child_tags
+        .remove("PumpkinTerrainStage");
     let mut resumed = ProtoChunk::from_chunk_data(&loaded, &world_gen);
     assert_eq!(resumed.stage, StagedChunkEnum::Noise);
     assert_eq!(
