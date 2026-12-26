@@ -684,7 +684,6 @@ mod tests {
 #[cfg(test)]
 mod failed_place_resync_tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
@@ -694,7 +693,7 @@ mod failed_place_resync_tests {
     use pumpkin_data::packet::CURRENT_MC_VERSION;
     use pumpkin_protocol::ConnectionState;
     use pumpkin_protocol::codec::var_int::VarInt;
-    use pumpkin_protocol::java::client::play::{CBlockUpdate, CSetPlayerInventory};
+    use pumpkin_protocol::java::client::play::{CBlockUpdate, CKeepAlive, CSetPlayerInventory};
     use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
     use pumpkin_protocol::java::server::play::SUseItemOn;
     use pumpkin_protocol::packet::MultiVersionJavaPacket;
@@ -705,6 +704,7 @@ mod failed_place_resync_tests {
 
     use crate::data::VanillaData;
     use crate::entity::EntityBase;
+    use crate::entity::ai::test_support;
     use crate::entity::player::Player;
     use crate::net::java::JavaClient;
     use crate::net::java::pending::PendingConnection;
@@ -712,25 +712,24 @@ mod failed_place_resync_tests {
     use crate::server::Server;
 
     async fn count_resync_packets(
-        decoder: &mut TCPNetworkDecoder<
-            tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-        >,
-    ) -> (usize, usize) {
+        java: &JavaClient,
+        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::DuplexStream>>,
+        marker: i64,
+    ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+        assert!(java.try_send_packet(&CKeepAlive::new(marker)));
+        let packets =
+            test_support::read_java_packets_through_marker(decoder, CURRENT_MC_VERSION, marker)
+                .await?;
         let mut block_updates = 0usize;
         let mut slot_syncs = 0usize;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) if pkt.id == CBlockUpdate::to_id(CURRENT_MC_VERSION) => {
-                    block_updates += 1;
-                }
-                Ok(Ok(pkt)) if pkt.id == CSetPlayerInventory::to_id(CURRENT_MC_VERSION) => {
-                    slot_syncs += 1;
-                }
-                Ok(Ok(_)) => {}
-                _ => break,
+        for pkt in packets {
+            if pkt.id == CBlockUpdate::to_id(CURRENT_MC_VERSION) {
+                block_updates += 1;
+            } else if pkt.id == CSetPlayerInventory::to_id(CURRENT_MC_VERSION) {
+                slot_syncs += 1;
             }
         }
-        (block_updates, slot_syncs)
+        Ok((block_updates, slot_syncs))
     }
 
     fn spawn_java_player(
@@ -819,10 +818,10 @@ mod failed_place_resync_tests {
             ItemStack::new(8, &Item::COBBLESTONE),
         );
 
-        let (peer_read, _peer_write) = tokio::io::split(peer);
-        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer_read));
-
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
         let java = player.client.java().ok_or("No Java client")?;
+        let _drain = count_resync_packets(java, &mut decoder, 1).await?;
+
         let packet = SUseItemOn {
             hand: VarInt(0),
             position: clicked,
@@ -835,7 +834,7 @@ mod failed_place_resync_tests {
         java.handle_use_item_on(&player, &packet, &server)?;
 
         assert_eq!(player.inventory().held_item().item_count, 8);
-        let (block_updates, slot_syncs) = count_resync_packets(&mut decoder).await;
+        let (block_updates, slot_syncs) = count_resync_packets(java, &mut decoder, 2).await?;
         assert!(
             block_updates >= 2,
             "expected clicked + adjacent CBlockUpdate, got {block_updates}"
@@ -859,7 +858,8 @@ mod failed_place_resync_tests {
         };
         java.handle_use_item_on(&player, &far_packet, &server)?;
         assert_eq!(player.inventory().held_item().item_count, 8);
-        let (far_block_updates, far_slot_syncs) = count_resync_packets(&mut decoder).await;
+        let (far_block_updates, far_slot_syncs) =
+            count_resync_packets(java, &mut decoder, 3).await?;
         assert!(
             far_block_updates >= 2,
             "expected unloaded-chunk CBlockUpdate resync"

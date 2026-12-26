@@ -570,14 +570,13 @@ fn dismount_if_riding(entity: &crate::entity::Entity) {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use pumpkin_data::packet::CURRENT_MC_VERSION;
     use pumpkin_protocol::ConnectionState;
     use pumpkin_protocol::java::client::play::{
-        CEntityPositionSync, CUpdateEntityPos, CUpdateEntityRot,
+        CEntityPositionSync, CKeepAlive, CUpdateEntityPos, CUpdateEntityRot,
     };
     use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
     use pumpkin_protocol::packet::MultiVersionJavaPacket;
@@ -588,6 +587,7 @@ mod tests {
     use super::{ClientMove, encode_delta};
     use crate::data::VanillaData;
     use crate::entity::EntityBase;
+    use crate::entity::ai::test_support;
     use crate::entity::player::Player;
     use crate::net::java::JavaClient;
     use crate::net::java::pending::PendingConnection;
@@ -636,19 +636,18 @@ mod tests {
     }
 
     async fn read_packet_ids(
-        decoder: &mut TCPNetworkDecoder<
-            tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
-        >,
-        max_packets: usize,
-    ) -> Vec<i32> {
-        let mut ids = Vec::new();
-        for _ in 0..max_packets {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) => ids.push(pkt.id),
-                _ => break,
-            }
-        }
-        ids
+        client: &JavaClient,
+        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::DuplexStream>>,
+        marker: i64,
+    ) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        assert!(client.try_send_packet(&CKeepAlive::new(marker)));
+        Ok(
+            test_support::read_java_packets_through_marker(decoder, CURRENT_MC_VERSION, marker)
+                .await?
+                .into_iter()
+                .map(|pkt| pkt.id)
+                .collect(),
+        )
     }
 
     #[test]
@@ -698,9 +697,9 @@ mod tests {
             .entity_tracker
             .add_entity(&(mover.clone() as Arc<dyn EntityBase>), &world);
 
-        let (viewer_read, _viewer_write) = tokio::io::split(viewer_peer);
-        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_read));
-        let _drain = read_packet_ids(&mut decoder, 16).await;
+        let viewer_client = viewer.client.java().ok_or("No Java client")?;
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_peer));
+        let _drain = read_packet_ids(viewer_client, &mut decoder, 1).await?;
 
         // Rotating without moving must NOT clobber `last_sent_pos`
         let dismounted_at = Vector3::new(230.5, 64.0, 12.5);
@@ -714,7 +713,7 @@ mod tests {
             horizontal_collision: false,
         });
         assert_eq!(mover.get_entity().last_sent_pos.load(), start);
-        let rot_ids = read_packet_ids(&mut decoder, 8).await;
+        let rot_ids = read_packet_ids(viewer_client, &mut decoder, 2).await?;
         assert!(rot_ids.contains(&CUpdateEntityRot::to_id(CURRENT_MC_VERSION)));
 
         // Walking 1.0 block (`last_pos` delta = 1.0, but `last_sent_pos` delta = 129.0) must emit CEntityPositionSync
@@ -723,7 +722,7 @@ mod tests {
         mover.broadcast_client_move(walked, true, true, false);
         assert_eq!(mover.get_entity().last_sent_pos.load(), walked);
 
-        let move_ids = read_packet_ids(&mut decoder, 8).await;
+        let move_ids = read_packet_ids(viewer_client, &mut decoder, 3).await?;
         assert!(move_ids.contains(&CEntityPositionSync::to_id(CURRENT_MC_VERSION)));
         assert!(!move_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
 
@@ -732,7 +731,7 @@ mod tests {
         mover.get_entity().set_pos(next);
         mover.broadcast_client_move(next, true, true, false);
         assert_eq!(mover.get_entity().last_sent_pos.load(), next);
-        let small_ids = read_packet_ids(&mut decoder, 8).await;
+        let small_ids = read_packet_ids(viewer_client, &mut decoder, 4).await?;
         assert!(small_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
 
         Ok(())

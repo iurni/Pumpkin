@@ -8856,22 +8856,21 @@ mod cross_dimension_teleport_tests {
 
 #[cfg(test)]
 mod passenger_sync_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use pumpkin_data::entity::EntityType;
     use pumpkin_data::packet::CURRENT_MC_VERSION;
     use pumpkin_protocol::ConnectionState;
-    use pumpkin_protocol::java::client::play::CEntityPositionSync;
+    use pumpkin_protocol::java::client::play::{CEntityPositionSync, CKeepAlive};
     use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
     use pumpkin_protocol::packet::MultiVersionJavaPacket;
     use pumpkin_util::GameMode;
     use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+    use std::sync::Arc;
     use uuid::Uuid;
 
     use crate::data::VanillaData;
+    use crate::entity::ai::test_support;
     use crate::entity::player::Player;
     use crate::entity::r#type::from_type;
     use crate::entity::{EntityBase, position_rider};
@@ -8974,16 +8973,12 @@ mod passenger_sync_tests {
             .entity_tracker
             .add_entity(&(rider.clone() as Arc<dyn EntityBase>), &world);
 
-        let (viewer_read, _viewer_write) = tokio::io::split(viewer_peer);
-        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_read));
-        for _ in 0..16 {
-            if tokio::time::timeout(Duration::from_millis(40), decoder.get_raw_packet())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
+        let viewer_client = viewer.client.java().ok_or("No Java client")?;
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_peer));
+        assert!(viewer_client.try_send_packet(&CKeepAlive::new(1)));
+        let _drain =
+            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 1)
+                .await?;
 
         boat.get_entity()
             .remove_passenger(rider.get_entity().entity_id);
@@ -8992,17 +8987,13 @@ mod passenger_sync_tests {
             "dismount must update passenger last_sent_pos"
         );
 
-        let mut saw_sync = false;
-        for _ in 0..8 {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) if pkt.id == CEntityPositionSync::to_id(CURRENT_MC_VERSION) => {
-                    saw_sync = true;
-                    break;
-                }
-                Ok(Ok(_)) => {}
-                _ => break,
-            }
-        }
+        assert!(viewer_client.try_send_packet(&CKeepAlive::new(2)));
+        let packets =
+            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 2)
+                .await?;
+        let saw_sync = packets
+            .iter()
+            .any(|pkt| pkt.id == CEntityPositionSync::to_id(CURRENT_MC_VERSION));
         assert!(
             saw_sync,
             "viewer must receive CEntityPositionSync on passenger dismount"
