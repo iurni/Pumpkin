@@ -543,9 +543,9 @@ pub fn may_interact(projectile: &dyn EntityBase, world: &World, pos: &BlockPos) 
         || world.level_info.load().game_rules.mob_griefing
 }
 
-/// Whether the projectile may break blocks it hits. Projectiles carry no `can_break` predicate, so an adventure mode owner can't break anything.
+/// Whether the projectile may break blocks it hits.
 #[must_use]
-pub fn may_break(projectile: &dyn EntityBase, world: &World) -> bool {
+pub fn may_break(projectile: &dyn EntityBase, world: &World, pos: &BlockPos) -> bool {
     if !projectile
         .get_entity()
         .entity_type
@@ -558,9 +558,11 @@ pub fn may_break(projectile: &dyn EntityBase, world: &World) -> bool {
     {
         return false;
     }
-    let owner = projectile
-        .get_projectile_owner()
-        .and_then(|owner| owner.get(world));
+    let owner = projectile.get_projectile_owner();
+    if owner.is_some_and(|owner| owner.can_break(world, pos)) {
+        return true;
+    }
+    let owner = owner.and_then(|owner| owner.get(world));
     match owner.as_ref().map(|owner| owner.get_player()) {
         Some(Some(player)) => player.gamemode.load() != GameMode::Adventure,
         Some(None) => world.level_info.load().game_rules.mob_griefing,
@@ -586,9 +588,40 @@ pub fn get_hit_result_on_move_vector(
     clip_block: ClipBlock,
 ) -> Option<ProjectileHit> {
     let entity = projectile.get_entity();
+    get_hit_result(
+        entity,
+        entity.pos.load(),
+        entity.velocity.load(),
+        compute_margin(entity),
+        can_hit_entity,
+        clip_block,
+    )
+}
+
+pub(crate) fn get_hit_result_on_view_vector(
+    entity: &Entity,
+    from: Vector3<f64>,
+    to: Vector3<f64>,
+) -> Option<ProjectileHit> {
+    get_hit_result(
+        entity,
+        from,
+        to - from,
+        0.0,
+        |other| !other.is_spectator() && other.can_hit(),
+        ClipBlock::Collider,
+    )
+}
+
+fn get_hit_result(
+    entity: &Entity,
+    from: Vector3<f64>,
+    delta: Vector3<f64>,
+    margin: f64,
+    can_hit_entity: impl Fn(&dyn EntityBase) -> bool,
+    clip_block: ClipBlock,
+) -> Option<ProjectileHit> {
     let world = entity.world.load();
-    let delta = entity.velocity.load();
-    let from = entity.pos.load();
     let mut to = from + delta;
     let normal = delta.normalize() * -1.0;
 
@@ -610,9 +643,15 @@ pub fn get_hit_result_on_move_vector(
         .load()
         .expand_towards(delta.x, delta.y, delta.z)
         .expand_all(1.0);
-    if let Some((entity, hit_pos)) =
-        nearest_entity_hit(entity, &world, &search_box, from, to, can_hit_entity)
-    {
+    if let Some((entity, hit_pos)) = nearest_entity_hit(
+        entity,
+        &world,
+        &search_box,
+        from,
+        to,
+        margin,
+        can_hit_entity,
+    ) {
         hit = Some(ProjectileHit::Entity {
             entity,
             hit_pos,
@@ -634,16 +673,16 @@ fn entities_in(world: &World, search_box: &BoundingBox) -> Vec<Arc<dyn EntityBas
     candidates
 }
 
-/// The entity in `search_box` the segment enters first, its box grown by the projectile's age.
+/// The entity in `search_box` the segment enters first, its box grown by the supplied margin.
 fn nearest_entity_hit(
     projectile: &Entity,
     world: &World,
     search_box: &BoundingBox,
     from: Vector3<f64>,
     to: Vector3<f64>,
+    margin: f64,
     can_hit: impl Fn(&dyn EntityBase) -> bool,
 ) -> Option<(Arc<dyn EntityBase>, Vector3<f64>)> {
-    let margin = compute_margin(projectile);
     let mut nearest = None;
     let mut nearest_distance = f64::MAX;
     for candidate in entities_in(world, search_box) {

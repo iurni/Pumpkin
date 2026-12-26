@@ -110,8 +110,15 @@ pub struct ContainerImpl {
     pub items: Vec<(u8, crate::item_stack::ItemStack)>,
 }
 impl PartialEq for ContainerImpl {
-    fn eq(&self, _other: &Self) -> bool {
-        false
+    fn eq(&self, other: &Self) -> bool {
+        let left = self.slots();
+        let right = other.slots();
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => a.are_equal(b),
+                (None, None) => true,
+                _ => false,
+            })
     }
 }
 impl Eq for ContainerImpl {}
@@ -121,17 +128,38 @@ impl std::fmt::Debug for ContainerImpl {
     }
 }
 impl ContainerImpl {
+    pub const MAX_SIZE: usize = 256;
+
+    /// Returns slots through the last item, keeping the last entry for each index.
+    #[must_use]
+    pub fn slots(&self) -> Vec<Option<&crate::item_stack::ItemStack>> {
+        let Some(max) = self.items.iter().map(|(slot, _)| *slot).max() else {
+            return Vec::new();
+        };
+        let mut slots = vec![None; usize::from(max) + 1];
+        for (slot, item) in &self.items {
+            slots[usize::from(*slot)] = Some(item);
+        }
+        slots
+    }
+
     pub fn read_data(tag: &NbtTag) -> Option<Self> {
         let mut items = Vec::new();
         if let NbtTag::List(l) = tag {
             for item_tag in l {
+                // Vanilla keeps the item and drops the entries past the limit.
+                if items.len() == Self::MAX_SIZE {
+                    break;
+                }
                 if let NbtTag::Compound(c) = item_tag
-                    && let Some(slot) = c.get_int("slot")
-                    && let Some(item_compound) = c.get_compound("item")
-                    && let Some(stack) =
-                        crate::item_stack::ItemStack::read_item_stack(item_compound)
+                    && let Some(slot) = c
+                        .get_numeric_int("slot")
+                        .and_then(|slot| u8::try_from(slot).ok())
+                    && let Some(stack) = c
+                        .get("item")
+                        .and_then(crate::item_stack::ItemStack::read_item_stack_template)
                 {
-                    items.push((slot as u8, stack));
+                    items.push((slot, stack));
                 }
             }
         }
@@ -580,4 +608,61 @@ impl DataComponentImpl for SignTextBackImpl {
         )
     }
     default_impl!(SignTextBack);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Item;
+
+    #[test]
+    fn container_accepts_both_item_template_forms() -> Result<(), &'static str> {
+        let mut short = NbtCompound::new();
+        short.put_int("slot", 2);
+        short.put_string("item", "minecraft:emerald".to_string());
+        let mut stack = NbtCompound::new();
+        stack.put_string("id", "minecraft:diamond".to_string());
+        stack.put_int("count", 6);
+        let mut full = NbtCompound::new();
+        full.put_int("slot", 0);
+        full.put_compound("item", stack);
+
+        let contents = ContainerImpl::read_data(&NbtTag::List(vec![
+            NbtTag::Compound(short),
+            NbtTag::Compound(full),
+        ]))
+        .ok_or("missing container")?;
+        let slots = contents.slots();
+        let [Some(first), None, Some(last)] = slots.as_slice() else {
+            return Err("lost a template or its slot");
+        };
+        assert_eq!((first.item, first.item_count), (&Item::DIAMOND, 6));
+        assert_eq!((last.item, last.item_count), (&Item::EMERALD, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn container_ignores_entries_past_the_limit() -> Result<(), &'static str> {
+        let entries = (0..=ContainerImpl::MAX_SIZE)
+            .map(|index| {
+                let mut entry = NbtCompound::new();
+                entry.put_int("slot", 0);
+                let item = if index < ContainerImpl::MAX_SIZE {
+                    "minecraft:diamond"
+                } else {
+                    "minecraft:emerald"
+                };
+                entry.put_string("item", item.to_string());
+                NbtTag::Compound(entry)
+            })
+            .collect();
+
+        let contents = ContainerImpl::read_data(&NbtTag::List(entries)).ok_or("lost container")?;
+        let slots = contents.slots();
+        let [Some(stack)] = slots.as_slice() else {
+            return Err("expected one slot");
+        };
+        assert_eq!(stack.item, &Item::DIAMOND);
+        Ok(())
+    }
 }
