@@ -1,20 +1,10 @@
-use super::EnderDragonPhase;
-use crate::entity::boss::ender_dragon::EnderDragonEntity;
+use super::{EnderDragonEntity, Phase};
+use crate::entity::EntityBase;
 
-pub struct HoveringPhase;
-
-impl super::Phase for HoveringPhase {
-    fn get_type(&self) -> EnderDragonPhase {
-        EnderDragonPhase::Hovering
-    }
-
-    fn begin(&self, dragon: &EnderDragonEntity) {
-        dragon.set_target_location(None);
-    }
-
-    fn tick(&self, _dragon: &EnderDragonEntity) {}
-
-    fn get_fly_speed(&self) -> f32 {
-        1.0
+impl Phase {
+    pub(super) fn hover(&self, dragon: &EnderDragonEntity) {
+        self.flight()
+            .target
+            .get_or_insert_with(|| dragon.get_entity().pos.load());
     }
 }

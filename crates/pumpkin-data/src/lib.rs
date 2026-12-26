@@ -260,6 +260,11 @@ pub mod fluid;
 #[path = "generated/block.rs"]
 pub mod block_properties;
 
+#[cfg(feature = "block")]
+#[rustfmt::skip]
+#[path = "generated/infested_blocks.rs"]
+mod infested_blocks;
+
 #[cfg(feature = "bedrock_creative")]
 #[rustfmt::skip]
 #[path = "generated/bedrock_creative.rs"]
@@ -310,11 +315,6 @@ pub mod suspicious_effects;
 #[rustfmt::skip]
 #[path = "generated/effect.rs"]
 pub mod effect;
-
-#[cfg(feature = "effect")]
-#[rustfmt::skip]
-#[path = "generated/status_effect.rs"]
-pub mod status_effect;
 
 #[cfg(feature = "structures")]
 #[rustfmt::skip]

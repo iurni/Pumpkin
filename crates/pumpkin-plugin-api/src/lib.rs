@@ -1,4 +1,4 @@
-//! Rust SDK for plugins targeting `pumpkin:plugin@0.2.0`.
+//! Rust SDK for plugins targeting `pumpkin:plugin@0.2.1`.
 //!
 //! Implement [`Plugin`] and export it with [`register_plugin!`]. Register handlers in
 //! [`Plugin::on_load`]; [`Plugin::new`] and [`Plugin::metadata`] stay synchronous.
@@ -45,7 +45,7 @@ mod registry;
 pub mod scheduler;
 pub mod worldgen;
 
-/// The generated `pumpkin:plugin@0.2.0` guest bindings
+/// The generated `pumpkin:plugin@0.2.1` guest bindings
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -55,16 +55,7 @@ pub mod worldgen;
     missing_docs
 )]
 pub mod wit {
-    wit_bindgen::generate!({
-        path: "../pumpkin-plugin-wit/v0.2",
-        world: "plugin",
-        pub_export_macro: true,
-        chainable_methods: [
-            "pumpkin:plugin/command@0.2.0#command",
-            "pumpkin:plugin/command@0.2.0#command-node",
-            "pumpkin:plugin/text@0.2.0#text-component"
-        ]
-    });
+    include!("generated/bindings.rs");
 }
 
 /// Host interfaces, with the async and synchronous functions the WIT declares

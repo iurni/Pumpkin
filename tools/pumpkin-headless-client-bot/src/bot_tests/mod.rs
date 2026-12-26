@@ -1,8 +1,10 @@
 mod attack_event;
 mod embedded_stop;
 mod login_and_movement;
+mod passenger_chunk_view;
 mod peaceful_despawn;
 mod status_ping;
+mod world_border;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -30,9 +32,12 @@ pub async fn run_bot_tests(
     peaceful_despawn::run_mid_tick_difficulty_test(server, &bot1, summary_lines)?;
 
     attack_event::run_attack_event_test(server, &mut bot1, summary_lines).await?;
+    world_border::run_world_border_test(server, &mut bot1, summary_lines).await?;
 
     drop(bot1);
     drop(bot2);
+
+    passenger_chunk_view::run_passenger_chunk_view_test(server, addr, summary_lines).await?;
 
     embedded_stop::run_embedded_stop_test(summary_lines).await?;
 

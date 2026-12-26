@@ -55,6 +55,9 @@ pub enum LootCondition {
         raining: Option<bool>,
         thundering: Option<bool>,
     },
+    EnchantmentActiveCheck {
+        active: bool,
+    },
     DamageSourceTag {
         tag: &'static str,
         expected: bool,
@@ -117,9 +120,41 @@ pub enum LootFunctionKind {
     ApplyBonus(LootBonusFormula),
     FurnaceSmelt,
     SetStewEffect(Cow<'static, [LootStewEffect]>),
+    ExplorationMap {
+        destination: Cow<'static, str>,
+        decoration: Cow<'static, str>,
+        zoom: i8,
+        search_radius: i32,
+        skip_existing_chunks: bool,
+    },
+    DiscardWithoutMapId,
+    SetPotion(Cow<'static, str>),
+    SetDamage {
+        damage: LootNumberProvider,
+        add: bool,
+    },
+    SetOminousBottleAmplifier(LootNumberProvider),
+    SetInstrument(Cow<'static, str>),
+    SetName {
+        name: Cow<'static, str>,
+        is_translate: bool,
+        target_item_name: bool,
+    },
+    CopyState {
+        block: Cow<'static, str>,
+        properties: Cow<'static, [Cow<'static, str>]>,
+    },
+    EnchantRandomly {
+        options: Cow<'static, [Cow<'static, str>]>,
+        only_compatible: bool,
+    },
     EnchantWithLevels {
         levels: LootNumberProvider,
-        options: Option<Cow<'static, [Cow<'static, str>]>>,
+        options: Cow<'static, [Cow<'static, str>]>,
+    },
+    SetEnchantments {
+        enchantments: Cow<'static, [(Cow<'static, str>, LootNumberProvider)]>,
+        add: bool,
     },
 }
 
@@ -224,6 +259,9 @@ pub enum DynamicLootCondition {
         raining: Option<bool>,
         thundering: Option<bool>,
     },
+    EnchantmentActiveCheck {
+        active: bool,
+    },
     DamageSourceTag {
         tag: String,
         expected: bool,
@@ -313,6 +351,9 @@ impl From<LootCondition> for DynamicLootCondition {
                 raining,
                 thundering,
             },
+            LootCondition::EnchantmentActiveCheck { active } => {
+                Self::EnchantmentActiveCheck { active }
+            }
             LootCondition::DamageSourceTag { tag, expected } => Self::DamageSourceTag {
                 tag: tag.into(),
                 expected,
@@ -442,6 +483,7 @@ impl From<LootPool> for DynamicLootPool {
 
 #[derive(Clone, Debug, Default)]
 pub struct DynamicLootTable {
+    pub random_sequence: Option<crate::identifier::Identifier>,
     pub pools: Vec<DynamicLootPool>,
     pub functions: Vec<DynamicLootFunction>,
 }
@@ -449,6 +491,7 @@ pub struct DynamicLootTable {
 impl From<&LootTable> for DynamicLootTable {
     fn from(table: &LootTable) -> Self {
         Self {
+            random_sequence: None,
             pools: table
                 .pools
                 .iter()

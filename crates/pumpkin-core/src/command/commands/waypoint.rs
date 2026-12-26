@@ -65,10 +65,10 @@ impl CommandExecutor for ColorExecutor {
         if let Some(player) = context.source.as_player() {
             let packet = CWaypoint::update_position(
                 uuid,
-                WaypointIcon {
-                    style: WaypointIcon::DEFAULT_STYLE,
-                    color: color_val,
-                },
+                Some(WaypointIcon::from_rgb(
+                    Some(WaypointIcon::DEFAULT_STYLE),
+                    color_val,
+                )),
                 block_pos,
             );
             player.try_send_client_packet(&packet);
@@ -143,12 +143,14 @@ impl CommandExecutor for StyleExecutor {
         if let Some(player) = context.source.as_player() {
             let packet = CWaypoint::update_position(
                 uuid,
-                WaypointIcon {
-                    style: style_owned
-                        .as_deref()
-                        .unwrap_or(WaypointIcon::DEFAULT_STYLE),
-                    color: None,
-                },
+                Some(WaypointIcon::from_rgb(
+                    Some(
+                        style_owned
+                            .as_deref()
+                            .unwrap_or(WaypointIcon::DEFAULT_STYLE),
+                    ),
+                    None,
+                )),
                 block_pos,
             );
             player.try_send_client_packet(&packet);

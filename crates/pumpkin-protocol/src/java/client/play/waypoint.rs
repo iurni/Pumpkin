@@ -5,7 +5,6 @@ use crate::{ClientPacket, VarInt, WritingError};
 use pumpkin_data::packet::clientbound::play::WAYPOINT;
 use pumpkin_macros::java_packet;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::text::color::RGBColor;
 use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
@@ -18,49 +17,77 @@ pub enum WaypointOperation {
     Update = 2,
 }
 
-/// Where the waypoint points. Variant order is the wire id (vanilla `TrackedWaypoint.Type`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaypointTarget {
-    Empty,
     Position(BlockPos),
-    Chunk(Vector2<i32>),
+    Chunk { x: i32, z: i32 },
     Azimuth(f32),
+    Empty,
 }
 
 impl WaypointTarget {
-    const fn type_id(&self) -> i32 {
+    const fn type_id(self) -> i32 {
         match self {
             Self::Empty => 0,
             Self::Position(_) => 1,
-            Self::Chunk(_) => 2,
+            Self::Chunk { .. } => 2,
             Self::Azimuth(_) => 3,
         }
     }
 }
 
-/// Vanilla `Waypoint.Icon`: a style asset key plus an optional RGB color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaypointIcon<'a> {
-    pub style: &'a str,
-    pub color: Option<RGBColor>,
+    pub style: Option<&'a str>,
+    pub color: i32,
 }
 
-impl WaypointIcon<'_> {
+impl<'a> WaypointIcon<'a> {
     /// Vanilla `WaypointStyleAssets.DEFAULT`.
     pub const DEFAULT_STYLE: &'static str = "minecraft:default";
+    /// Sentinel color value meaning no color override (client derives color from UUID).
+    pub const NO_COLOR: i32 = -1;
 
-    /// Vanilla `Waypoint.Icon.NULL`, the client picks a color from the waypoint's UUID.
-    pub const NULL: WaypointIcon<'static> = WaypointIcon {
-        style: Self::DEFAULT_STYLE,
-        color: None,
-    };
+    /// Builds a waypoint icon using the published WIT-compatible representation.
+    #[must_use]
+    pub const fn from_rgb(style: Option<&'a str>, color: Option<RGBColor>) -> Self {
+        let color = match color {
+            Some(rgb) => i32::from_be_bytes([0, rgb.red, rgb.green, rgb.blue]),
+            None => Self::NO_COLOR,
+        };
+        Self { style, color }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct TrackedWaypoint<'a> {
     pub identifier: Uuid,
-    pub icon: WaypointIcon<'a>,
+    pub icon: Option<WaypointIcon<'a>>,
     pub target: WaypointTarget,
+}
+
+impl TrackedWaypoint<'_> {
+    #[must_use]
+    pub const fn empty(identifier: Uuid) -> Self {
+        Self {
+            identifier,
+            icon: None,
+            target: WaypointTarget::Empty,
+        }
+    }
+
+    #[must_use]
+    pub const fn set_position(
+        identifier: Uuid,
+        icon: Option<WaypointIcon<'_>>,
+        position: BlockPos,
+    ) -> TrackedWaypoint<'_> {
+        TrackedWaypoint {
+            identifier,
+            icon,
+            target: WaypointTarget::Position(position),
+        }
+    }
 }
 
 /// Syncs tracked waypoints (`ClientboundTrackedWaypointPacket`) to client.
@@ -75,7 +102,7 @@ impl<'a> CWaypoint<'a> {
     pub const fn new(
         operation: WaypointOperation,
         identifier: Uuid,
-        icon: WaypointIcon<'a>,
+        icon: Option<WaypointIcon<'a>>,
         target: WaypointTarget,
     ) -> Self {
         Self {
@@ -91,40 +118,34 @@ impl<'a> CWaypoint<'a> {
     /// Vanilla `removeWaypoint`, the client only looks at the identifier here.
     #[must_use]
     pub const fn remove(identifier: Uuid) -> Self {
-        Self::new(
-            WaypointOperation::Untrack,
-            identifier,
-            WaypointIcon::NULL,
-            WaypointTarget::Empty,
-        )
+        Self {
+            operation: WaypointOperation::Untrack,
+            waypoint: TrackedWaypoint::empty(identifier),
+        }
     }
 
     #[must_use]
     pub const fn add_position(
         identifier: Uuid,
-        icon: WaypointIcon<'a>,
+        icon: Option<WaypointIcon<'a>>,
         position: BlockPos,
     ) -> Self {
-        Self::new(
-            WaypointOperation::Track,
-            identifier,
-            icon,
-            WaypointTarget::Position(position),
-        )
+        Self {
+            operation: WaypointOperation::Track,
+            waypoint: TrackedWaypoint::set_position(identifier, icon, position),
+        }
     }
 
     #[must_use]
     pub const fn update_position(
         identifier: Uuid,
-        icon: WaypointIcon<'a>,
+        icon: Option<WaypointIcon<'a>>,
         position: BlockPos,
     ) -> Self {
-        Self::new(
-            WaypointOperation::Update,
-            identifier,
-            icon,
-            WaypointTarget::Position(position),
-        )
+        Self {
+            operation: WaypointOperation::Update,
+            waypoint: TrackedWaypoint::set_position(identifier, icon, position),
+        }
     }
 }
 
@@ -141,13 +162,29 @@ impl ClientPacket for CWaypoint<'_> {
         write.write_bool(true)?;
         write.write_uuid(&self.waypoint.identifier)?;
 
-        let icon = &self.waypoint.icon;
-        write.write_string(icon.style)?;
+        let style = self
+            .waypoint
+            .icon
+            .as_ref()
+            .and_then(|icon| icon.style)
+            .unwrap_or(WaypointIcon::DEFAULT_STYLE);
+        if style.contains(':') {
+            write.write_string(style)?;
+        } else {
+            write.write_string(&format!("minecraft:{style}"))?;
+        }
+
         // yeah, RGB_COLOR is three raw bytes, not an int
-        write.write_option(&icon.color, |w, color| {
-            w.write_u8(color.red)?;
-            w.write_u8(color.green)?;
-            w.write_u8(color.blue)
+        let rgb = self.waypoint.icon.as_ref().and_then(|icon| {
+            (icon.color >= 0).then(|| {
+                let [_, r, g, b] = icon.color.to_be_bytes();
+                [r, g, b]
+            })
+        });
+        write.write_option(&rgb, |w, color| {
+            w.write_u8(color[0])?;
+            w.write_u8(color[1])?;
+            w.write_u8(color[2])
         })?;
 
         write.write_var_int(&VarInt(self.waypoint.target.type_id()))?;
@@ -158,9 +195,9 @@ impl ClientPacket for CWaypoint<'_> {
                 write.write_var_int(&VarInt(pos.0.y))?;
                 write.write_var_int(&VarInt(pos.0.z))?;
             }
-            WaypointTarget::Chunk(chunk) => {
-                write.write_var_int(&VarInt(chunk.x))?;
-                write.write_var_int(&VarInt(chunk.y))?;
+            WaypointTarget::Chunk { x, z } => {
+                write.write_var_int(&VarInt(x))?;
+                write.write_var_int(&VarInt(z))?;
             }
             WaypointTarget::Azimuth(angle) => write.write_f32_be(angle)?,
         }
@@ -172,7 +209,6 @@ impl ClientPacket for CWaypoint<'_> {
 #[cfg(test)]
 mod tests {
     use pumpkin_util::math::position::BlockPos;
-    use pumpkin_util::math::vector2::Vector2;
     use pumpkin_util::text::color::RGBColor;
     use pumpkin_util::version::JavaMinecraftVersion;
     use uuid::Uuid;
@@ -208,13 +244,13 @@ mod tests {
 
     #[test]
     fn position_target_is_three_varints() -> Result<(), Box<dyn std::error::Error>> {
-        let icon = WaypointIcon {
-            style: WaypointIcon::DEFAULT_STYLE,
-            color: Some(RGBColor::new(0x12, 0x34, 0x56)),
-        };
+        let icon = WaypointIcon::from_rgb(
+            Some(WaypointIcon::DEFAULT_STYLE),
+            Some(RGBColor::new(0x12, 0x34, 0x56)),
+        );
         let encoded = encode(&CWaypoint::add_position(
             ID,
-            icon,
+            Some(icon),
             BlockPos::new(1, -1, 300),
         ))?;
         let mut expected = header(0, Some([0x12, 0x34, 0x56]), 1);
@@ -229,8 +265,8 @@ mod tests {
         let chunk = CWaypoint::new(
             WaypointOperation::Update,
             ID,
-            WaypointIcon::NULL,
-            WaypointTarget::Chunk(Vector2::new(2, -2)),
+            None,
+            WaypointTarget::Chunk { x: 2, z: -2 },
         );
         let mut expected = header(2, None, 2);
         expected.extend_from_slice(&[0x02, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F]);
@@ -239,7 +275,7 @@ mod tests {
         let azimuth = CWaypoint::new(
             WaypointOperation::Track,
             ID,
-            WaypointIcon::NULL,
+            None,
             WaypointTarget::Azimuth(1.5),
         );
         let mut expected = header(0, None, 3);

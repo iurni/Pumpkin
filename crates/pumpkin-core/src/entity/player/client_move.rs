@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::block::entities::piston::PistonBlockEntity;
+use pumpkin_data::BlockDirection;
 use pumpkin_data::translation;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
 use pumpkin_protocol::java::client::play::{
@@ -12,7 +14,7 @@ use pumpkin_util::GameMode;
 use pumpkin_util::math::{vector3::Vector3, wrap_degrees};
 use pumpkin_util::text::TextComponent;
 
-use crate::entity::EntityBase;
+use crate::entity::{EntityBase, MoverType};
 use crate::net::{ClientPlatform, DisconnectReason};
 use crate::plugin::player::player_input::PlayerInputEvent;
 use crate::plugin::player::player_move::PlayerMoveEvent;
@@ -44,11 +46,11 @@ pub enum ClientMoveOutcome {
 }
 
 impl Player {
-    const fn clamp_horizontal(pos: f64) -> f64 {
+    pub(crate) const fn clamp_horizontal(pos: f64) -> f64 {
         pos.clamp(-3.0E7, 3.0E7)
     }
 
-    const fn clamp_vertical(pos: f64) -> f64 {
+    pub(crate) const fn clamp_vertical(pos: f64) -> f64 {
         pos.clamp(-2.0E7, 2.0E7)
     }
 
@@ -147,23 +149,16 @@ impl Player {
 
     /// Snap the client back. Vanilla `ServerGamePacketListenerImpl.teleport` used when a move is refused.
     pub fn reject_client_move(&self) {
+        self.send_position_correction();
+    }
+
+    pub(super) fn send_position_correction(&self) {
         let entity = self.get_entity();
         let position = entity.pos.load();
-        let teleport_id = self.teleport_id_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if !matches!(
-            self.client.as_ref(),
-            ClientPlatform::Java(c)
-                if c.version.load() < pumpkin_util::version::JavaMinecraftVersion::V_1_9
-        ) {
-            *self
-                .awaiting_teleport
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((teleport_id.into(), position));
-        }
+        let teleport_id = self.start_teleport(position);
         match self.client.as_ref() {
             ClientPlatform::Java(_) => {
-                self.try_send_client_packet(&CPlayerPosition::new(
+                self.send_teleport_packet(&CPlayerPosition::new(
                     teleport_id.into(),
                     position,
                     Vector3::new(0.0, 0.0, 0.0),
@@ -207,13 +202,13 @@ impl Player {
             return ClientMoveOutcome::Rejected;
         }
 
+        // Vanilla `handleMovePlayer` ignores moves while `wonGame`.
+        if self.is_out_of_level() {
+            return ClientMoveOutcome::Ignored;
+        }
+
         // Vanilla `absSnapRotationTo` while awaiting a teleport: look only.
-        if self
-            .awaiting_teleport
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
+        if self.is_awaiting_teleport() {
             self.apply_and_broadcast_look(requested);
             return ClientMoveOutcome::Ignored;
         }
@@ -240,6 +235,10 @@ impl Player {
             entity.horizontal_collision.store(false, Ordering::Relaxed);
             self.apply_and_broadcast_look(requested);
             entity.movement.store(Vector3::default());
+            // Vanilla `handlePlayerPositionChange` also calls `getChunkSource().move` for a passenger.
+            if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                chunker::update_position(&player);
+            }
             return ClientMoveOutcome::Applied;
         }
 
@@ -354,12 +353,62 @@ impl Player {
         }
         if delta.length_squared() > 1.0E-5 {
             self.update_last_action_time();
-            self.check_location_enchantments(pos, requested.on_ground);
         }
         entity.emit_client_movement(self, delta);
         self.progress_motion(delta);
 
         ClientMoveOutcome::Applied
+    }
+
+    /// Vanilla `ServerPlayer.move` for the movers the client runs too: a moving block or a
+    /// shulker pushed this player. The server copy moves and watchers see it, so the next client
+    /// move continues from here. Java clients run the same move themselves; Bedrock clients get
+    /// no moving blocks, so they get a piston push as motion.
+    pub fn apply_pushed_move(&self, mover: MoverType, movement: Vector3<f64>) {
+        let entity = self.get_entity();
+        if entity.has_vehicle() || self.is_spectator() {
+            return;
+        }
+        let movement = if mover == MoverType::Piston {
+            entity.limit_piston_movement(movement)
+        } else {
+            movement
+        };
+        if movement == Vector3::default() {
+            return;
+        }
+        // Keeps the client's ground and support on a sideways push, which honey drags need.
+        let movement = entity.adjust_movement_for_collisions(movement, self);
+        let last_pos = entity.pos.load();
+        let pos = last_pos + movement;
+        entity.set_pos(pos);
+        self.broadcast_client_move(pos, entity.on_ground.load(Ordering::Relaxed), true, false);
+        // The client's next move can repeat this position, which skips the update there.
+        if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
+            chunker::update_position(&player);
+        }
+        // TODO: The client keeps this displacement as velocity and slides on with friction.
+        // It needs a correction that moves the player once, like `CCorrectPlayerMovePrediction`.
+        if mover == MoverType::Piston && self.client.bedrock().is_some() {
+            entity
+                .push_impulse
+                .store(entity.push_impulse.load() + movement);
+        }
+    }
+
+    /// A moving slime block launched this player along `direction`. Java clients launch
+    /// themselves, Bedrock clients get the velocity vanilla's client would set.
+    pub fn apply_piston_launch(&self, direction: BlockDirection) {
+        let Some(client) = self.client.bedrock() else {
+            return;
+        };
+        if self.get_entity().has_vehicle() || self.is_spectator() {
+            return;
+        }
+        let velocity = PistonBlockEntity::launched_velocity(client.client_delta.load(), direction);
+        if let Some(velocity) = self.fire_velocity_event(velocity) {
+            self.send_own_velocity(velocity);
+        }
     }
 
     fn look_changed(&self, requested: ClientMove) -> bool {
@@ -525,14 +574,13 @@ fn dismount_if_riding(entity: &crate::entity::Entity) {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
     use pumpkin_data::packet::CURRENT_MC_VERSION;
     use pumpkin_protocol::ConnectionState;
     use pumpkin_protocol::java::client::play::{
-        CEntityPositionSync, CUpdateEntityPos, CUpdateEntityRot,
+        CEntityPositionSync, CKeepAlive, CUpdateEntityPos, CUpdateEntityRot,
     };
     use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
     use pumpkin_protocol::packet::MultiVersionJavaPacket;
@@ -543,6 +591,7 @@ mod tests {
     use super::{ClientMove, encode_delta};
     use crate::data::VanillaData;
     use crate::entity::EntityBase;
+    use crate::entity::ai::test_support;
     use crate::entity::player::Player;
     use crate::net::java::JavaClient;
     use crate::net::java::pending::PendingConnection;
@@ -550,7 +599,7 @@ mod tests {
     use crate::server::Server;
     use crate::world::chunker;
 
-    async fn spawn_java_player(
+    fn spawn_java_player(
         server: &Arc<Server>,
         world: &Arc<crate::world::World>,
         name: &str,
@@ -572,7 +621,8 @@ mod tests {
             properties: ArcSwap::from_pointee(vec![]),
             profile_actions: None,
         };
-        let mut client = JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
+        let mut client =
+            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
         client.connection_state.store(ConnectionState::Play);
         client.start_outgoing_packet_task();
         let player = Arc::new(Player::new(
@@ -590,17 +640,18 @@ mod tests {
     }
 
     async fn read_packet_ids(
-        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
-        max_packets: usize,
-    ) -> Vec<i32> {
-        let mut ids = Vec::new();
-        for _ in 0..max_packets {
-            match tokio::time::timeout(Duration::from_millis(80), decoder.get_raw_packet()).await {
-                Ok(Ok(pkt)) => ids.push(pkt.id),
-                _ => break,
-            }
-        }
-        ids
+        client: &JavaClient,
+        decoder: &mut TCPNetworkDecoder<tokio::io::BufReader<tokio::io::DuplexStream>>,
+        marker: i64,
+    ) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        assert!(client.try_send_packet(&CKeepAlive::new(marker)));
+        Ok(
+            test_support::read_java_packets_through_marker(decoder, CURRENT_MC_VERSION, marker)
+                .await?
+                .into_iter()
+                .map(|pkt| pkt.id)
+                .collect(),
+        )
     }
 
     #[test]
@@ -616,7 +667,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let basic = BasicConfiguration {
-            default_level_name: directory.path().join("world").to_string_lossy().into_owned(),
+            default_level_name: directory
+                .path()
+                .join("world")
+                .to_string_lossy()
+                .into_owned(),
             allow_nether: false,
             allow_end: false,
             ..Default::default()
@@ -634,8 +689,8 @@ mod tests {
         let world = server.worlds.load().first().cloned().ok_or("No world")?;
 
         let start = Vector3::new(100.5, 64.0, 12.5);
-        let (mover, _mover_peer) = spawn_java_player(&server, &world, "Mover", start).await?;
-        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", start).await?;
+        let (mover, _mover_peer) = spawn_java_player(&server, &world, "Mover", start)?;
+        let (viewer, viewer_peer) = spawn_java_player(&server, &world, "Viewer", start)?;
         chunker::update_position(&viewer);
         viewer
             .chunk_sender
@@ -646,9 +701,9 @@ mod tests {
             .entity_tracker
             .add_entity(&(mover.clone() as Arc<dyn EntityBase>), &world);
 
-        let (viewer_read, _viewer_write) = tokio::io::split(viewer_peer);
-        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_read));
-        let _drain = read_packet_ids(&mut decoder, 16).await;
+        let viewer_client = viewer.client.java().ok_or("No Java client")?;
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(viewer_peer));
+        let _drain = read_packet_ids(viewer_client, &mut decoder, 1).await?;
 
         // Rotating without moving must NOT clobber `last_sent_pos`
         let dismounted_at = Vector3::new(230.5, 64.0, 12.5);
@@ -662,7 +717,7 @@ mod tests {
             horizontal_collision: false,
         });
         assert_eq!(mover.get_entity().last_sent_pos.load(), start);
-        let rot_ids = read_packet_ids(&mut decoder, 8).await;
+        let rot_ids = read_packet_ids(viewer_client, &mut decoder, 2).await?;
         assert!(rot_ids.contains(&CUpdateEntityRot::to_id(CURRENT_MC_VERSION)));
 
         // Walking 1.0 block (`last_pos` delta = 1.0, but `last_sent_pos` delta = 129.0) must emit CEntityPositionSync
@@ -671,7 +726,7 @@ mod tests {
         mover.broadcast_client_move(walked, true, true, false);
         assert_eq!(mover.get_entity().last_sent_pos.load(), walked);
 
-        let move_ids = read_packet_ids(&mut decoder, 8).await;
+        let move_ids = read_packet_ids(viewer_client, &mut decoder, 3).await?;
         assert!(move_ids.contains(&CEntityPositionSync::to_id(CURRENT_MC_VERSION)));
         assert!(!move_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
 
@@ -680,7 +735,7 @@ mod tests {
         mover.get_entity().set_pos(next);
         mover.broadcast_client_move(next, true, true, false);
         assert_eq!(mover.get_entity().last_sent_pos.load(), next);
-        let small_ids = read_packet_ids(&mut decoder, 8).await;
+        let small_ids = read_packet_ids(viewer_client, &mut decoder, 4).await?;
         assert!(small_ids.contains(&CUpdateEntityPos::to_id(CURRENT_MC_VERSION)));
 
         Ok(())

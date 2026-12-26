@@ -1,113 +1,140 @@
-use super::EnderDragonPhase;
-use crate::entity::{
-    Entity, area_effect_cloud::AreaEffectCloudEntity, boss::ender_dragon::EnderDragonEntity,
-};
-use pumpkin_data::effect::StatusEffect;
+use super::{EnderDragonEntity, EnderDragonPhase, Phase};
+use std::sync::{Arc, PoisonError, atomic::Ordering};
+
 use pumpkin_data::entity::EntityType;
-use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack;
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
-use std::sync::{Arc, Weak};
+
+use crate::entity::{Entity, EntityBase, area_effect_cloud::AreaEffectCloudEntity};
 
 const FLAME_DURATION: i32 = 200;
-const FLAME_COUNT: i32 = 4;
+const SITTING_FLAME_ATTACKS_COUNT: i32 = 4;
+const WARMUP_TIME: i32 = 10;
 const FLAME_RADIUS: f32 = 5.0;
 
-pub struct SitBreathingPhase;
-
-impl super::Phase for SitBreathingPhase {
-    fn get_type(&self) -> EnderDragonPhase {
-        EnderDragonPhase::SitBreathing
-    }
-
-    fn begin(&self, dragon: &EnderDragonEntity) {
-        dragon.set_target_location(None);
-        *dragon
-            .breathing_timer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
-        *dragon
-            .flame_count
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-    }
-
-    fn end(&self, dragon: &EnderDragonEntity) {
-        let cloud = dragon
-            .breathing_cloud
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(cloud) = cloud.as_ref().and_then(Weak::upgrade) {
-            cloud.get_entity().remove();
-        }
-    }
-
-    fn tick(&self, dragon: &EnderDragonEntity) {
-        let elapsed = {
-            let mut timer = dragon
-                .breathing_timer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *timer += 1;
-            *timer
-        };
-        if elapsed >= FLAME_DURATION {
-            let flame_count = *dragon
-                .flame_count
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            dragon.set_phase(if flame_count >= FLAME_COUNT {
+impl Phase {
+    pub(super) fn breathe(&self, dragon: &EnderDragonEntity) {
+        let ticks = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks >= FLAME_DURATION {
+            let count = dragon.phase_manager.flame_count.load(Ordering::Relaxed);
+            dragon.set_phase(if count >= SITTING_FLAME_ATTACKS_COUNT {
                 EnderDragonPhase::TakingOff
             } else {
                 EnderDragonPhase::SitScanning
             });
-        } else if elapsed == 10 {
-            spawn_flame(dragon);
+        } else if ticks == WARMUP_TIME {
+            dragon.spawn_flame();
         }
     }
 }
 
-fn spawn_flame(dragon: &EnderDragonEntity) {
-    let entity = &dragon.mob_entity.living_entity.entity;
-    let pos = entity.pos.load();
-    let head = &dragon.parts[0].entity;
-    let head_pos = head.pos.load();
-    let world = entity.world.load();
-    let away = Vector3::new(head_pos.x - pos.x, 0.0, head_pos.z - pos.z).normalize();
-    let ahead = head_pos + away * (f64::from(FLAME_RADIUS) / 2.0);
-    let initial_y = (head_pos.y + f64::from(head.height()) / 2.0).floor() as i32;
-    let x = ahead.x.floor() as i32;
-    let z = ahead.z.floor() as i32;
-    let y = (world.min_y..=initial_y)
-        .rev()
-        .find(|y| !world.get_block_state(&BlockPos::new(x, *y, z)).is_air())
-        .unwrap_or(initial_y);
-    let cloud_entity = Entity::new(
-        world.clone(),
-        Vector3::new(ahead.x, f64::from(y + 1), ahead.z),
-        &EntityType::AREA_EFFECT_CLOUD,
-    );
-    let cloud = AreaEffectCloudEntity::create(
-        cloud_entity,
-        ItemStack::new(0, &Item::DRAGON_BREATH),
-        vec![(&StatusEffect::INSTANT_DAMAGE, 1, 0, false, true, true)],
-        FLAME_DURATION,
-        FLAME_RADIUS,
-        20,
-        10,
-        0.0,
-        0,
-    );
-    if let Some(cloud_entity) = cloud.cast_any().downcast_ref::<AreaEffectCloudEntity>() {
-        *cloud_entity
-            .radius_on_tick
+impl EnderDragonEntity {
+    fn spawn_flame(&self) {
+        let entity = self.get_entity();
+        let world = entity.world.load();
+        let pos = entity.pos.load();
+        let head = &self.parts[0].entity;
+        let head_pos = head.pos.load();
+        let look = Vector3::new(head_pos.x - pos.x, 0.0, head_pos.z - pos.z).normalize();
+        let x = head_pos.x + look.x * f64::from(FLAME_RADIUS) / 2.0;
+        let z = head_pos.z + look.z * f64::from(FLAME_RADIUS) / 2.0;
+        let initial_y = head_pos.y + f64::from(head.height()) * 0.5;
+        let mut y = initial_y;
+        while world
+            .get_block_state(&BlockPos::containing(x, y, z))
+            .is_air()
+        {
+            y -= 1.0;
+            if y < 0.0 {
+                y = initial_y;
+                break;
+            }
+        }
+        let start = Vector3::new(x, y.floor() + 1.0, z);
+        let cloud = Entity::new(world.clone(), start, &EntityType::AREA_EFFECT_CLOUD);
+        let flame =
+            AreaEffectCloudEntity::create_dragon_flame(cloud, entity, FLAME_DURATION, FLAME_RADIUS);
+        *self
+            .phase_manager
+            .flame
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0.0;
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&flame));
+        world.spawn_entity(flame);
     }
-    *dragon
-        .breathing_cloud
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&cloud));
-    world.spawn_entity(cloud);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support;
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_nbt::compound::NbtCompound;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn perched_flames_warm_up_and_end_on_takeoff() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let pos = Vector3::new(0.0, 80.0, 0.0);
+        let dragon =
+            EnderDragonEntity::new(Entity::new(world.clone(), pos, &EntityType::ENDER_DRAGON));
+        assert!(world.add_entity_silent(dragon.clone()));
+        let cloud = || {
+            world
+                .entities
+                .load()
+                .iter()
+                .find(|e| e.get_entity().entity_type == &EntityType::AREA_EFFECT_CLOUD)
+                .cloned()
+        };
+        let phase = dragon
+            .phase_manager
+            .get_phase(EnderDragonPhase::SitBreathing);
+        for cycle in 1..=4 {
+            dragon.set_phase(EnderDragonPhase::SitBreathing);
+            for _ in 0..9 {
+                phase.tick(&dragon);
+            }
+            assert!(cloud().is_none());
+            phase.tick(&dragon);
+            let flame = cloud().ok_or("missing flame after warmup")?;
+            if cycle == 1 {
+                let mut saved = NbtCompound::new();
+                flame.write_custom_nbt(&mut saved);
+                let restored = AreaEffectCloudEntity::new(Entity::new(
+                    world.clone(),
+                    pos,
+                    &EntityType::AREA_EFFECT_CLOUD,
+                ));
+                restored.read_custom_nbt(&saved);
+                let mut reloaded = NbtCompound::new();
+                restored.write_custom_nbt(&mut reloaded);
+                assert_eq!(
+                    reloaded.get_uuid("Owner"),
+                    Some(dragon.get_entity().entity_uuid)
+                );
+                assert_eq!(reloaded.get_float("RadiusPerTick"), Some(0.0));
+                assert_eq!(reloaded.get_float("Radius"), Some(5.0));
+                assert_eq!(
+                    reloaded.get("potion_contents"),
+                    saved.get("potion_contents")
+                );
+            }
+            for _ in 10..199 {
+                phase.tick(&dragon);
+            }
+            assert!(!flame.get_entity().is_removed());
+            phase.tick(&dragon);
+            assert!(flame.get_entity().is_removed());
+            assert_eq!(
+                dragon.current_phase(),
+                if cycle < 4 {
+                    EnderDragonPhase::SitScanning
+                } else {
+                    EnderDragonPhase::TakingOff
+                }
+            );
+        }
+        server.shutdown().await;
+        Ok(())
+    }
 }
