@@ -59,7 +59,10 @@ impl Connection {
     const fn target(&self) -> WaypointTarget {
         match *self {
             Self::Block { last_position } => WaypointTarget::Position(last_position),
-            Self::Chunk { last_position } => WaypointTarget::Chunk(last_position),
+            Self::Chunk { last_position } => WaypointTarget::Chunk {
+                x: last_position.x,
+                z: last_position.y,
+            },
             Self::Azimuth { last_angle } => WaypointTarget::Azimuth(last_angle),
         }
     }
@@ -137,8 +140,8 @@ impl Connection {
 /// hmm, vanilla falls back to the team color here, but Pumpkin teams always have a color
 /// (white by default) while vanilla ones start without one. Sending it would paint every team
 /// member white, so we leave the color to the client, which derives it from the UUID.
-const fn waypoint_icon() -> WaypointIcon<'static> {
-    WaypointIcon::NULL
+const fn waypoint_icon() -> Option<WaypointIcon<'static>> {
+    None
 }
 
 /// Vanilla `Entity.distanceTo`, done in floats like the Java.
