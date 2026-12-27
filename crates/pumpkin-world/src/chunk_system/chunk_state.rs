@@ -308,17 +308,20 @@ impl Chunk {
                 custom_data: Mutex::new(NbtCompound::new()),
                 sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
                 preserved_tags: Mutex::new(NbtCompound::new()),
-                structure_spawn_bounds: std::sync::OnceLock::new(),
+                structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
             })),
         ) {
             Self::Proto(proto) => proto,
             Self::Level(_) => panic!("Cannot upgrade a Level chunk"),
         };
 
-        let proto_chunk = *proto_chunk_box;
+        let mut proto_chunk = *proto_chunk_box;
+        proto_chunk.store_generation_metadata();
 
         let sections = Self::build_level_sections(&proto_chunk, dimension);
         let heightmaps = Self::build_level_heightmaps(&proto_chunk, dimension.min_y);
+
+        let pending = proto_chunk.take_pending_block_entities();
 
         // Move the light data instead of cloning it
         // By taking ownership of proto_chunk, we can move the light data directly
@@ -331,7 +334,7 @@ impl Chunk {
 
         // Convert pending block entities from structure generation to actual block entities
         let mut pending_block_entities = FxHashMap::default();
-        for nbt in proto_chunk.pending_block_entities {
+        for nbt in pending {
             if let Some(x) = nbt.get_int("x")
                 && let Some(y) = nbt.get_int("y")
                 && let Some(z) = nbt.get_int("z")
@@ -366,9 +369,12 @@ impl Chunk {
                             .map(|(k, col)| (*k, col.as_ref())),
                     ),
             );
-            std::sync::OnceLock::from(bounds)
+            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+                source: None,
+                bounds,
+            })))
         } else {
-            std::sync::OnceLock::new()
+            arc_swap::ArcSwapOption::empty()
         };
 
         let chunk = ChunkData {
@@ -379,7 +385,7 @@ impl Chunk {
             x: proto_chunk.x,
             z: proto_chunk.z,
             dirty: AtomicBool::new(true),
-            block_ticks: ChunkTickScheduler::default(),
+            block_ticks: ChunkTickScheduler::from_iter(proto_chunk.block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(proto_chunk.fluid_ticks),
             block_entity_snapshot_revision: AtomicU64::new(0),
             pending_block_entities: Mutex::new(pending_block_entities),

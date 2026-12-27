@@ -237,7 +237,7 @@ impl StriderEntity {
         let world = entity.world.load();
         let block_pos = entity.block_pos.load();
         let (inside_block, _) = world.get_block_and_state(&block_pos);
-        let on_pos = entity.get_pos_with_y_offset(0.2).0;
+        let on_pos = entity.get_on_pos_legacy();
         let (on_block, _) = world.get_block_and_state(&on_pos);
         let in_warm_blocks = inside_block.has_tag(&tag::Block::MINECRAFT_STRIDER_WARM_BLOCKS)
             || on_block.has_tag(&tag::Block::MINECRAFT_STRIDER_WARM_BLOCKS)
@@ -614,7 +614,7 @@ impl ItemSteerable for StriderEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::ai::test_support::world;
+    use crate::test_support::TestWorld;
     use pumpkin_util::math::position::BlockPos;
     use pumpkin_util::math::vector2::Vector2;
     use pumpkin_util::math::vector3::Vector3;
@@ -635,8 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn suffocating_modifier_updates_movement_speed() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
+        let world = TestWorld::new();
         let strider = create_strider(&world);
 
         let base_speed = strider
@@ -669,8 +668,7 @@ mod tests {
 
     #[tokio::test]
     async fn passenger_mounting_and_lava_check() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
+        let world = TestWorld::new();
         world
             .level
             .loaded_chunks
@@ -705,8 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn dismount_on_lava_lake_falls_back_to_strider_top() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
+        let world = TestWorld::new();
         world
             .level
             .loaded_chunks
@@ -747,8 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn dismount_lands_on_safe_ground_next_to_lava() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
+        let world = TestWorld::new();
         world
             .level
             .loaded_chunks
@@ -791,8 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn strider_spawn_rules() -> TestResult {
-        let folder = tempfile::tempdir()?;
-        let world = world(&folder);
+        let world = TestWorld::new();
         world
             .level
             .loaded_chunks
